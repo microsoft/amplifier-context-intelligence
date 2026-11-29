@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from dataclasses import asdict
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +24,7 @@ import pytest
 from fastapi import FastAPI
 
 from context_intelligence_server import blob_retention as r
+from context_intelligence_server import retention_service
 from context_intelligence_server.auth import BearerTokenMiddleware
 from context_intelligence_server.blob_coordination import (
     Coordinator,
@@ -38,7 +41,7 @@ from context_intelligence_server.retention_service import (
     JobNotFound,
     RetentionService,
 )
-from context_intelligence_server.routers.admin import router
+from context_intelligence_server.routers.admin import require_admin, router
 
 
 def payload(root: Path, key: str = "old", session: str = "session") -> Path:
@@ -446,14 +449,585 @@ def test_scan_cookie_survives_consumed_entry_deletion_and_directory_replacement(
     assert report.changed == previous + 1
 
 
+def _preview_data_state(root: Path) -> dict:
+    """Ignore checkpoint metadata, not changes to payloads, directories or lock."""
+    return {
+        str(p.relative_to(root)): (
+            r.fingerprint(p.stat()),
+            p.read_bytes() if p.is_file() else None,
+        )
+        for p in root.rglob("*")
+        if p.relative_to(root).parts[0] != r.METADATA
+    }
+
+
+def _assert_preview_only_checkpoint(root: Path, before: dict) -> dict:
+    assert _preview_data_state(root) == before
+    directory = root / r.METADATA
+    # No expiry DB, rollback journal, payload copies or leftover temporary file.
+    assert {str(p.relative_to(directory)) for p in directory.rglob("*")} == {SNAPSHOT}
+    checkpoint = directory / SNAPSHOT
+    assert checkpoint.stat().st_mode & 0o077 == 0
+    saved = json.loads(checkpoint.read_text())
+    assert saved["confirmed"] is False and saved["report"]["deleted"] == 0
+    return saved
+
+
+def _preview_identity(job: dict) -> dict:
+    return {
+        key: job[key]
+        for key in (
+            "id",
+            "older_than",
+            "cutoff_ns",
+            "preview_started_ns",
+            "preview_deadline_ns",
+        )
+    }
+
+
+@pytest.fixture
+def preview_tree(tmp_path):
+    root = tmp_path / "root"
+    for session in range(3):
+        for key in range(25):
+            payload(root, f"old-{key}", f"s{session}")
+        for key in range(3):
+            recent = payload(root, f"recent-{key}", f"s{session}")
+            now = time.time_ns()
+            os.utime(recent, ns=(now, now))
+    # Service initialization owns creation of the lifetime lock, not preview.
+    with r.RootLock(root):
+        pass
+    return root, _preview_data_state(root)
+
+
+def _crash_preview_after_window(root: Path, *, completed_session: bool = False) -> dict:
+    """Exit the real child only AFTER a nonempty scan window is checkpointed."""
+    code = """
+import asyncio, json, os, sys
+from context_intelligence_server import blob_retention as r, retention_service as rs
+
+rs.PREVIEW_CHECKPOINT_SECONDS = 0
+scan = r.scan_window
+def bounded(*args, **kwargs):
+    return scan(*args, **kwargs, max_entries=11, max_candidates=5, budget_ns=10**9)
+r.scan_window = bounded
+checkpoint = rs.RetentionService._checkpoint_preview
+def crash(self):
+    checkpoint(self)
+    completed = sys.argv[2] != "completed" or (
+        self._progress.completed and self.report.files > self._progress.report.files
+    )
+    if self.job["windows"] and self.report.files and not self._cursor.done and completed:
+        os._exit(73)
+rs.RetentionService._checkpoint_preview = crash
+
+async def main():
+    service = await rs.RetentionService.open(sys.argv[1])
+    job = await service.preview("30d")
+    print(json.dumps(job), flush=True)
+    await service.task
+    raise AssertionError("Preview completed without hitting the crash boundary")
+asyncio.run(main())
+"""
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            code,
+            str(root),
+            "completed" if completed_session else "window",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    assert child.returncode == 73, child.stdout + child.stderr
+    return json.loads(child.stdout)
+
+
+@pytest.mark.parametrize("changed_mount", [False, True], ids=["same-mount", "new-mount"])
+async def test_real_process_preview_crash_resumes_checkpoint(
+    preview_tree, monkeypatch, changed_mount
+):
+    root, before = preview_tree
+    admitted = await asyncio.to_thread(
+        _crash_preview_after_window, root, completed_session=changed_mount
+    )
+    saved = _assert_preview_only_checkpoint(root, before)
+    assert saved["state"] == "previewing" and saved["windows"] > 0
+    assert 0 < saved["report"]["files"] < 75 and not saved["cursor"]["done"]
+    assert saved["cursor"]["session_cookie"] > 0 and saved["mount"] is not None
+    assert _preview_identity(saved) == _preview_identity(admitted)
+
+    if changed_mount:
+        monkeypatch.setattr(
+            RetentionService,
+            "_mount_token",
+            staticmethod(lambda fd: "fixture-replacement-mount"),
+        )
+    service = await RetentionService.open(root, resume=False)
+    scans = []
+    scan = r.scan_window
+
+    def continued(path, cursor, report, started, **kwargs):
+        scans.append((json.loads(json.dumps(asdict(cursor))), asdict(report), started))
+        return scan(path, cursor, report, started, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("An unconfirmed recovered preview attempted deletion or recovery")
+
+    monkeypatch.setattr(r, "scan_window", continued)
+    monkeypatch.setattr(r, "apply_batch", forbidden)
+    monkeypatch.setattr(r, "recovery_page", forbidden)
+    try:
+        restored = service.status(saved["id"])
+        assert _preview_identity(restored) == _preview_identity(saved)
+        assert service.task is None and restored["state"] == "previewing"
+        if changed_mount:
+            assert restored["recovered_sessions"] == 1 and restored["windows"] == 0
+            expected_report = saved["progress"]["report"]
+            assert expected_report["files"] == 25 and expected_report["retained"] == 3
+            assert saved["report"]["files"] > expected_report["files"]
+            expected_cursor = asdict(r.ScanCursor())
+            completed = expected_report["samples"][0].split("/")[2]
+            blobs = r.Root.blobs
+
+            def unvisited(self, session):
+                assert session != completed, "A completed session was needlessly replayed"
+                return blobs(self, session)
+
+            monkeypatch.setattr(r.Root, "blobs", unvisited)
+        else:
+            assert restored["windows"] == saved["windows"]
+            expected_report, expected_cursor = saved["report"], saved["cursor"]
+        assert restored["report"] == expected_report
+        service.resume_preview()
+        await finish(service)
+        final = service.status(saved["id"])
+        assert scans[0] == (
+            expected_cursor,
+            expected_report,
+            saved["preview_started_ns"],
+        )
+        assert _preview_identity(final) == _preview_identity(saved)
+        assert final["state"] == "ready" and final["confirmed"] is False
+        assert final["windows"] > restored["windows"]
+        assert final["report"]["files"] == 75 and final["report"]["retained"] == 9
+        assert final["report"]["logical_bytes"] == 75 * len(b'{"value":1}')
+        assert final["report"]["allocated_bytes"] == sum(
+            p.stat().st_blocks * 512 for p in root.glob("*/blobs/old-*.json")
+        )
+        assert all(
+            final["report"][key] == 0
+            for key in ("deleted", "errors", "changed", "skipped")
+        )
+        assert final["recovery_rows"] == 0
+        assert len(final["report"]["samples"]) == 5
+        assert _assert_preview_only_checkpoint(root, before)["state"] == "ready"
+    finally:
+        await service.close()
+
+
+async def test_preview_progress_cap_does_not_limit_scan(preview_tree, monkeypatch):
+    root, before = preview_tree
+    monkeypatch.setattr(r, "PREVIEW_SESSION_LIMIT", 1)
+    service = await RetentionService.open(root)
+    try:
+        job = await ready(service)
+        saved = _assert_preview_only_checkpoint(root, before)
+        assert saved["report"]["files"] == 75 and saved["report"]["retained"] == 9
+        assert saved["progress"]["report"]["files"] == 25
+        assert saved["progress"]["baseline"] is None
+        assert (root / r.METADATA / SNAPSHOT).stat().st_size <= (
+            retention_service.PREVIEW_SNAPSHOT_LIMIT
+        )
+    finally:
+        await service.close()
+
+    reopened = await RetentionService.open(root)
+    try:
+        assert reopened.status(job)["report"] == saved["report"]
+        assert reopened.task is None
+    finally:
+        await reopened.close()
+
+
+def test_preview_checkpoint_reuses_one_bounded_staging_file(tmp_path, monkeypatch):
+    service = RetentionService(tmp_path)
+    # This exercises the real writer and exact encoded-size check, independent
+    # of the particular report fields in a valid checkpoint.
+    cap = 1_048_576
+    envelope = {"version": retention_service.PREVIEW_VERSION, "pad": ""}
+    overhead = len(json.dumps(envelope, separators=(",", ":")).encode())
+    envelope["pad"] = "a" * (cap - overhead)
+    service._persist(envelope)
+    metadata = tmp_path / r.METADATA
+    current = metadata / SNAPSHOT
+    original = current.read_bytes()
+    assert len(original) == cap
+
+    def interrupted_replace(*args, **kwargs):
+        raise OSError("fixture interruption before replacement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupted_replace)
+        for fill in ("b", "c", "d"):
+            envelope["pad"] = fill * (cap - overhead)
+            with pytest.raises(OSError, match="before replacement"):
+                service._persist(envelope)
+            assert current.read_bytes() == original
+            assert {p.name: p.stat().st_size for p in metadata.iterdir()} == {
+                SNAPSHOT: cap,
+                "current-job.tmp": cap,
+            }
+
+    staged = metadata / "current-job.tmp"
+    staged_bytes = staged.read_bytes()
+    with pytest.raises(r.RetentionError, match="exceeds size limit"):
+        service._persist({**envelope, "pad": envelope["pad"] + "!"})
+    assert current.read_bytes() == original and staged.read_bytes() == staged_bytes
+    service._persist(envelope)
+    assert current.read_bytes() == staged_bytes and not staged.exists()
+
+
+@pytest.mark.parametrize("action", ["shutdown", "cancel"])
+async def test_preview_shutdown_handoff_or_explicit_cancel_is_durable(
+    preview_tree, monkeypatch, action
+):
+    root, before = preview_tree
+    service = await RetentionService.open(root)
+    entered, release = threading.Event(), threading.Event()
+    scan = r.scan_window
+
+    def held(*args, **kwargs):
+        items = scan(*args, **kwargs)
+        if items and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return items
+
+    monkeypatch.setattr(r, "scan_window", held)
+    stopping = None
+    try:
+        admitted = await service.preview("30d")
+        await until(entered.is_set)
+        stopping = asyncio.create_task(
+            service.close() if action == "shutdown" else service.cancel(admitted["id"])
+        )
+        await until(
+            lambda: not service.accepting
+            if action == "shutdown"
+            else service.cancel_requested.is_set()
+        )
+        assert not stopping.done(), (
+            "An admitted window must finish before acknowledgement"
+        )
+        assert await asyncio.to_thread(external_lock, root) == 7
+        release.set()
+        await stopping
+        await service.close()
+    finally:
+        release.set()
+        if stopping is not None:
+            await stopping
+        await service.close()
+    saved = _assert_preview_only_checkpoint(root, before)
+    assert saved["state"] == ("previewing" if action == "shutdown" else "cancelled")
+    if action == "shutdown":
+        # Stopping must not start a checkpoint write. The first scan window
+        # is not yet due for a periodic save, so restart uses initial state.
+        assert saved["windows"] == saved["report"]["files"] == 0
+    else:
+        assert saved["windows"] > 0 and 0 < saved["report"]["files"] < 75
+    assert _preview_identity(saved) == _preview_identity(admitted)
+    assert "expires_ns" not in saved and not saved["cursor"]["done"]
+    assert await asyncio.to_thread(external_lock, root) == 0
+
+    reopened = await RetentionService.open(root)
+    try:
+        assert _preview_identity(reopened.status()) == _preview_identity(saved)
+        if action == "shutdown":
+            await finish(reopened)
+            final = reopened.status(saved["id"])
+            assert final["state"] == "ready"
+            assert final["report"]["files"] == 75 and final["report"]["retained"] == 9
+        else:
+            assert reopened.task is None
+            reopened.resume_preview()
+            assert reopened.task is None
+            final = reopened.status(saved["id"])
+            assert final["state"] == "cancelled"
+            assert final["windows"] == saved["windows"]
+            assert final["report"] == saved["report"]
+            with pytest.raises(JobConflict):
+                await reopened.start(saved["id"], "prune")
+        _assert_preview_only_checkpoint(root, before)
+    finally:
+        await reopened.close()
+
+
+async def test_ready_preview_restart_keeps_expiry_and_cancel_does_not_resurrect(
+    preview_tree,
+):
+    root, before = preview_tree
+    service = await RetentionService.open(root)
+    try:
+        job = await ready(service)
+        initial = service.status(job)
+    finally:
+        await service.close()
+    checkpoint = (root / r.METADATA / SNAPSHOT).read_bytes()
+
+    reopened = await RetentionService.open(root)
+    try:
+        assert reopened.status(job) == initial
+        assert reopened.task is None
+        remaining = (initial["expires_ns"] - time.time_ns()) / 10**9
+        assert 0 < reopened._ready_deadline - time.monotonic() <= remaining + 0.1
+        assert (root / r.METADATA / SNAPSHOT).read_bytes() == checkpoint
+        with pytest.raises(JobConflict, match="confirmation"):
+            await reopened.start(job, "yes")
+        assert (await reopened.cancel(job))["state"] == "cancelled"
+        assert _assert_preview_only_checkpoint(root, before)["state"] == "cancelled"
+    finally:
+        await reopened.close()
+    cancelled = (root / r.METADATA / SNAPSHOT).read_bytes()
+
+    final_service = await RetentionService.open(root)
+    try:
+        final = final_service.status(job)
+        assert final["state"] == "cancelled" and final_service.task is None
+        assert _preview_identity(final) == _preview_identity(initial)
+        assert final["expires_ns"] == initial["expires_ns"]
+        with pytest.raises(JobConflict):
+            await final_service.start(job, "prune")
+        assert (root / r.METADATA / SNAPSHOT).read_bytes() == cancelled
+        _assert_preview_only_checkpoint(root, before)
+    finally:
+        await final_service.close()
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["before-replace", "after-replace"])
+async def test_preview_cancel_io_error_is_not_an_acknowledgement(preview_tree, monkeypatch, replaced):
+    root, before = preview_tree
+    service = await RetentionService.open(root)
+    app = FastAPI()
+    app.state.retention_service = service
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: None
+    try:
+        job = await ready(service)
+        save = service._save_preview
+
+        def uncertain(*args):
+            if replaced:
+                save(*args)
+            raise OSError("injected checkpoint failure")
+
+        url = f"/admin/blobs/prune/{job}"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr(service, "_save_preview", uncertain)
+                assert (await client.post(f"{url}/cancel")).status_code == 503
+                assert (await client.get(url)).json()["state"] == "ready"
+                assert (await client.post(
+                    f"{url}/start", json={"confirmation": "prune"}
+                )).status_code == 409
+                assert _assert_preview_only_checkpoint(root, before)["state"] == (
+                    "cancelled" if replaced else "ready"
+                )
+            response = await client.post(f"{url}/cancel")
+            assert response.status_code == 202
+            assert response.json()["state"] == "cancelled"
+    finally:
+        await service.close()
+    reopened = await RetentionService.open(root)
+    try:
+        assert reopened.status(job)["state"] == "cancelled"
+        assert reopened.task is None
+        _assert_preview_only_checkpoint(root, before)
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.parametrize("phase", ["previewing", "ready"])
+async def test_expired_preview_restart_does_not_renew_budget_or_scan(
+    preview_tree, monkeypatch, phase
+):
+    root, before = preview_tree
+    if phase == "previewing":
+        await asyncio.to_thread(_crash_preview_after_window, root)
+    else:
+        service = await RetentionService.open(root)
+        try:
+            await ready(service)
+        finally:
+            await service.close()
+    saved = _assert_preview_only_checkpoint(root, before)
+    expired_ns = (
+        saved["preview_deadline_ns"] if phase == "previewing" else saved["expires_ns"]
+    )
+    # Advance this module's wall clock only, without sleeps or changing host time.
+    monkeypatch.setattr(
+        retention_service,
+        "time",
+        SimpleNamespace(time_ns=lambda: expired_ns + 1, monotonic=time.monotonic),
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("An expired preview must not scan or delete on restart")
+
+    monkeypatch.setattr(r, "scan_window", forbidden)
+    monkeypatch.setattr(r, "apply_batch", forbidden)
+    for _ in range(2):
+        reopened = await RetentionService.open(root)
+        try:
+            status = reopened.status(saved["id"])
+            expected = "failed" if phase == "previewing" else "cancelled"
+            assert status["state"] == expected and reopened.task is None
+            assert _preview_identity(status) == _preview_identity(saved)
+            assert status.get("expires_ns") == saved.get("expires_ns")
+            assert status["windows"] == saved["windows"]
+            assert status["report"] == saved["report"]
+            with pytest.raises(JobConflict):
+                await reopened.start(saved["id"], "prune")
+            assert _assert_preview_only_checkpoint(root, before)["state"] == expected
+        finally:
+            await reopened.close()
+
+
+@pytest.mark.parametrize("corrupt", [False, True], ids=["interrupted", "corrupt"])
+async def test_server_starts_and_answers_while_preview_checkpoint_read_is_blocked(
+    preview_tree, tmp_path, monkeypatch, corrupt
+):
+    from context_intelligence_server import main
+
+    root, before = preview_tree
+    admitted = await asyncio.to_thread(_crash_preview_after_window, root)
+    if corrupt:
+        (root / r.METADATA / SNAPSHOT).write_text("{")
+    app = FastAPI()
+    app.state.settings = SimpleNamespace(
+        blob_path=str(root), stateful_root=lambda: tmp_path / "state"
+    )
+    app.add_api_route("/status", main.get_status)
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: None
+    entered, release = threading.Event(), threading.Event()
+    load = RetentionService._load
+
+    def blocked_load(self):
+        entered.set()
+        assert release.wait(10), "test did not release checkpoint reader"
+        load(self)
+
+    @asynccontextmanager
+    async def local_core_lifespan(_app):
+        # Run the real outer server lifespan without starting external services.
+        yield
+
+    monkeypatch.setattr(RetentionService, "_load", blocked_load)
+    monkeypatch.setattr(main, "_server_lifespan", local_core_lifespan)
+    lifespan = main.lifespan(app)
+    startup = asyncio.create_task(lifespan.__aenter__())
+    try:
+        # Synchronous loading would leave startup stuck here.
+        await asyncio.wait_for(asyncio.shield(startup), 5)
+        await until(entered.is_set)
+        url = f"/admin/blobs/prune/{admitted['id']}"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            async with asyncio.timeout(5):
+                assert (await client.get("/status")).status_code == 200
+                assert (await client.get(url)).status_code == 503
+                preview = await client.post(
+                    "/admin/blobs/prune", json={"older_than": "30d"}
+                )
+                assert preview.status_code == 503
+                start = await client.post(f"{url}/start", json={"confirmation": "prune"})
+                assert start.status_code == 503
+                assert (await client.post(f"{url}/cancel")).status_code == 503
+            assert not release.is_set()
+            release.set()
+            service = app.state.retention_service
+            await service._recovery_task
+            if corrupt:
+                assert (await client.get(url)).status_code == 503
+                assert service.task is None
+            else:
+                await finish(service)
+                response = await client.get(url)
+                assert response.status_code == 200
+                assert _preview_identity(response.json()) == _preview_identity(admitted)
+                assert response.json()["state"] == "ready"
+            assert (await client.get("/status")).status_code == 200
+        assert _preview_data_state(root) == before
+    finally:
+        release.set()
+        await startup
+        await lifespan.__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize("boundary", ["expired", "shutdown"])
+async def test_queued_window_rechecks_budget_and_shutdown_before_scanning(
+    preview_tree, monkeypatch, boundary
+):
+    root, before = preview_tree
+    service = await RetentionService.open(root)
+    queued = threading.Event()
+    allow_scan = threading.Event()
+    real_scan = r.scan_window
+    calls = 0
+    work = service._work
+
+    async def delay_scan(operation, **kwargs):
+        if operation.__name__ == "scan_window":
+            queued.set()
+            assert await asyncio.to_thread(allow_scan.wait, 5)
+        return await work(operation, **kwargs)
+
+    def scan(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_work", delay_scan)
+    monkeypatch.setattr(r, "scan_window", scan)
+    closing = None
+    try:
+        job = await service.preview("30d")
+        await until(queued.is_set)
+        if boundary == "expired":
+            service._scan_deadline = time.monotonic() - 1
+        else:
+            closing = asyncio.create_task(service.close())
+            await until(lambda: not service.accepting)
+        allow_scan.set()
+        await finish(service)
+        assert calls == 0
+        saved = _assert_preview_only_checkpoint(root, before)
+        assert saved["id"] == job["id"] and saved["windows"] == 0
+        assert saved["state"] == ("failed" if boundary == "expired" else "previewing")
+    finally:
+        allow_scan.set()
+        if closing is not None:
+            await closing
+        await service.close()
+
+
 async def test_preview_side_effect_free_duplicate_expiry_and_cancel(tmp_path):
     old = payload(tmp_path)
     service = await RetentionService.open(tmp_path)
     try:
-        before = {str(p): p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
+        before = _preview_data_state(tmp_path)
         job = await ready(service)
-        after = {str(p): p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
-        assert before == after
+        assert _assert_preview_only_checkpoint(tmp_path, before)["state"] == "ready"
         with pytest.raises(JobConflict):
             await service.preview("30d")
         with pytest.raises(JobConflict):
@@ -469,7 +1043,8 @@ async def test_preview_side_effect_free_duplicate_expiry_and_cancel(tmp_path):
         assert (await service.cancel(job))["state"] == "cancelled"
         with pytest.raises(JobConflict):
             await service.start(job, "prune")
-        assert old.exists() and not (tmp_path / r.METADATA).exists()
+        assert old.exists()
+        assert _assert_preview_only_checkpoint(tmp_path, before)["state"] == "cancelled"
         new = await ready(service)
         assert new != job
     finally:
@@ -654,11 +1229,13 @@ async def test_backward_clock_refuses_apply_without_deletion(tmp_path):
     old = payload(tmp_path)
     service = await RetentionService.open(tmp_path)
     try:
+        before = _preview_data_state(tmp_path)
         job = await ready(service)
         service._last_wall = time.time_ns() + 10**12
         with pytest.raises(r.RetentionError, match="backwards"):
             await service.start(job, "prune")
-        assert old.exists() and not (tmp_path / r.METADATA).exists()
+        assert old.exists()
+        _assert_preview_only_checkpoint(tmp_path, before)
     finally:
         await service.close()
 
@@ -780,7 +1357,9 @@ async def test_admin_auth_validation_and_status_during_slow_scan(tmp_path, monke
 def _final_save_in_flight(service) -> bool:
     """True while the job's LAST checkpoint runs (old code: terminal state; new: finalizing)."""
     job = service.job
-    return job["state"] in TERMINAL or job.get("phase") in {"finalizing", "finished"}
+    return job is not None and (
+        job["state"] in TERMINAL or job.get("phase") in {"finalizing", "finished"}
+    )
 
 
 def _hold_final_save(service, monkeypatch, *, fail: bool = False):
@@ -1211,17 +1790,21 @@ with r.RootLock({str(tmp_path)!r}, exclusive=True) as lock, r.Ledger(lock.root, 
         timeout=5,
     )
     assert child.returncode == 73, child.stderr
-    directory = tmp_path / r.METADATA
-    before = {p.name: p.read_bytes() for p in directory.iterdir()}
+    before = _metadata_state(tmp_path)
+
+    def unchanged_ledger():
+        state = _metadata_state(tmp_path)
+        assert set(state) == set(before) | {SNAPSHOT}
+        assert {name: value for name, value in state.items() if name != SNAPSHOT} == before
+
     service = await RetentionService.open(tmp_path)
     try:
         job = await ready(service)
         assert service.status()["report"]["recovery_required"]
-        assert before == {p.name: p.read_bytes() for p in directory.iterdir()}
+        unchanged_ledger()
         await service.cancel(job)
-        assert old.exists() and before == {
-            p.name: p.read_bytes() for p in directory.iterdir()
-        }
+        assert old.exists()
+        unchanged_ledger()
         job = await ready(service)
         await service.start(job, "prune")
         await finish(service)

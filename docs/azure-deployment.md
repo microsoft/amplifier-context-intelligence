@@ -667,51 +667,32 @@ policy, or obtain/refresh Azure credentials. The setup below consists of
 **operator actions requiring approval**, not actions performed by deployment or
 by reading this guide.
 
-**Not deployment-ready by default:** this deployment uses the Amplifier Online
-**v1 `web-app-aca`** stack. Its approved scheduled-job provisioning path is
-**unverified**, and the current Azure Files backing for `/data/blobs` is
-**unqualified for online pruning**. An external credential bootstrap is also
-required and is not supplied by this CLI. Resolve these prerequisites before
-enabling retention; shipping the client alone does not resolve them.
+For a **manual preview or apply**, use the [online operator procedure](service-setup.md#online-keep-ingestion-available). It does not require a scheduled job, a managed identity, or any Azure provisioning. The remainder of this section is only for configuring unattended execution.
 
-### 1. Qualify storage before any production apply
+### 1. Check the server deployment prerequisites
 
-Online pruning requires a single server worker on **64-bit Linux with local
-filesystem semantics**. Azure Files persistence across revisions does not prove
-those semantics. First qualify a **disposable equivalent Azure Files share**,
-using the same protocol, mount options, container runtime, and server storage
-layout as production. Record evidence for:
+Confirm that a single retention-capable API worker owns the blob root. The job
+calls that API; it must not mount the share or run its own filesystem writer.
+Follow the [service guide's coordination boundary](service-setup.md#online-keep-ingestion-available)
+for the server's filesystem and writer requirements. The deployment owner should
+verify that the deployed mount supports those operations before enabling apply.
+This is an application compatibility check, not a procedure for operators to
+retest Azure Files durability before each run. A successful mount or preview
+alone does not establish compatibility for deletion.
 
-- Directory-cookie continuation after closing/reopening scan directories, including
-  concurrent entry changes.
-- Stable stat identity and timestamps (device/inode/size/mtime/ctime), as used by
-  preview/apply fingerprint checks.
-- POSIX `flock` exclusion, atomic rename/unlink, and directory `fsync`.
-- SQLite locking, crash recovery, and durability, including WAL where used by
-  server stores. The expiry ledger itself uses rollback journaling, not WAL.
-
-**Local pytest results cannot qualify a network share. Production apply on this
-Azure Files setup is unsupported until qualification succeeds.** If these
-guarantees cannot be established, leave scheduling disabled and arrange a
-separately reviewed supported storage path; do not infer safety from a successful
-mount or preview.
-
-Review the [service guide's coordination boundary](service-setup.md#online-keep-ingestion-available)
-as well: process-local online leases do not protect against separate/old writers.
-Inventory and control those writers through their existing service managers
-before apply. Do not blindly stop production ingestion or add stop/restart hooks
-to the scheduled job; online pruning keeps the supported server running.
+Before enabling an unattended job, resolve the provisioning and credential
+prerequisites below. If the deployed server's storage or writer configuration
+cannot support online apply, leave unattended deletion disabled.
 
 ### 2. Establish the approved scheduled-job and credential path
 
 Ask the platform owner to confirm an approved, platform-managed **Azure Container
-Apps scheduled Job** path for the existing v1 deployment. Use the
+Apps scheduled Job** path for the deployment you actually operate. On `main`,
+`amplifier-online.yaml` is the v2 API manifest and does not configure a retention
+job; `amplifier-online.v1.yaml` is the legacy manifest. Neither source file
+establishes which version is live or which job workflow is approved. Use the
 [Azure scheduled-jobs reference](https://learn.microsoft.com/en-us/azure/container-apps/jobs#scheduled-jobs)
-for platform concepts, not as proof that the current Amplifier Online v1 manifest
-supports them. Do **not** paste v2 schedule fields into `amplifier-online.yaml`,
-migrate deployment APIs, or assume a separate Amplifier Online project is
-required. Until the v1 provisioning/update path is confirmed, this is a setup
-checklist, not an executable provisioning recipe.
+for platform concepts. This is a setup checklist, not a provisioning recipe.
 
 Have the approved path supply and review these settings:
 
@@ -775,8 +756,8 @@ credential-bootstrap implementation or dependency installation is provided here.
 
 ### 3. Preview production, review, then explicitly approve deletion
 
-Only after storage qualification and the prerequisites above, run the approved
-job once with **`--dry-run`**, leaving its recurring schedule disabled. This is
+After verifying the server and unattended-execution prerequisites above, run the
+approved job once with **`--dry-run`**, leaving its recurring schedule disabled. This is
 the client command the reviewed bootstrap invokes; the endpoint and scratch path
 are **placeholders**, not a real endpoint or an existing credential:
 
@@ -857,7 +838,7 @@ deployment. Azure Files remains **unqualified**, including state-root/identity
 locking, directory fsync, identity mutation/restart and SQLite durability—not
 just retention scanning. Qualify those contracts on disposable equivalent storage
 before approving this upgrade on that backing; disabling pruning is insufficient.
-See [storage qualification](#1-qualify-storage-before-any-production-apply).
+This is a deployment and rollback rehearsal, not a per-run retention step.
 
 **Operator checklist — before allowing the successor to write:**
 

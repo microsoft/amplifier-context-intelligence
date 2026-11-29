@@ -254,8 +254,11 @@ cancellation. Keep online EX batches bounded (32 candidates, ceiling 64), yield
 the lifetime shared flock or allow separate-process writers to bypass it. Online
 scan cookies require 64-bit Linux; offline mode stays portable. No descriptor or
 lease crosses a scan yield, and recovery pages filter at most 512 PRIMARY KEY
-rows in memory, not SQL-filtered full scans. Confirmed snapshots checkpoint before
-deletion; unfinished restart jobs are interrupted, NEVER auto-resumed. Public `completed` only after the
+rows in memory, not SQL-filtered full scans. Resume only the unconfirmed preview,
+under its original scan deadline and ready expiry. Persist one bounded checkpoint
+per root; do not reuse directory offsets after a remount or renew a deadline on
+restart. Confirmed snapshots checkpoint before deletion; unfinished confirmed
+jobs are interrupted on restart, NEVER auto-resumed. Public `completed` only after the
 final `_save` fully succeeds (stay `running`/`finalizing` until then); a post-replace
 directory fsync failure reports `failed` yet a reopen may still read the replaced
 terminal snapshot, an uncertain outcome that is not a durability guarantee. Shutdown
@@ -273,12 +276,17 @@ handling, and the interactive command's TTY/no-`--yes` guard. No server/schema
 changes, scheduler auto-install, or ingestion stop/restart hooks. User-unit setup:
 `docs/service-setup.md` → "Nightly online pruning — explicit unattended opt-in".
 Azure setup: [explicit opt-in runbook](docs/azure-deployment.md#azure-scheduled-blob-retention--explicit-opt-in).
-The v1 job-provisioning path is unverified; Azure Files requires qualification
-before production apply, and unattended Entra credential bootstrap is external.
+Manual online retention does not depend on Azure scheduling. Verify filesystem
+and single-writer compatibility at deployment; do not make it a per-run operator
+task. Unattended Entra credential bootstrap is external.
 Tests: `uv run pytest tests/test_retention_scheduler.py tests/test_retention_client.py -q`.
 
 ### Blob migration and startup recovery invariants
 
+- Treat [RST-1](CONTRACTS.md#rst-1--optional-maintenance-does-not-gate-startup)
+  as a release gate: keep retention checkpoint I/O and scanning off the HTTP
+  startup path, fail closed on the prune API while it recovers, and do not
+  add a shutdown-only preview write. Retain the blocked-reader regression.
 - Parse blob URI paths as components without URL-decoding literal `%`, `?`, or `#`; retain structural, unsafe-component, metadata, and symlink guards.
 - A receipt `working_dir` scrub alone is not grounds for unsafe quarantine; refresh its digest and rebuild against the current DB. Legacy/v1 origin matching uses canonical source handle, ordinal, and line SHA without rewriting the old spool.
 - Both receipt DB rebuild paths preserve the existing ordinary file mode before payload copy; do not impose a fresh-DB mode policy or UID-folder rule.

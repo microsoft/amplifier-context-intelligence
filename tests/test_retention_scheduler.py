@@ -905,7 +905,14 @@ def test_real_http_dry_run_next_cycle_apply_non_tty_and_expiry(
     assert dry.returncode == 0 and not dry.stderr
     assert dry_receipt["outcome"] == "dry_run" and dry_receipt["counts"]["files"] == 1
     assert dry_receipt["cleanup_state"] == "cancelled" and old.exists()
-    assert not (old.parents[2] / ".ci-blob-retention").exists()
+    from context_intelligence_server.blob_retention import DATABASE, METADATA
+    from context_intelligence_server.retention_service import SNAPSHOT
+
+    directory = old.parents[2] / METADATA
+    assert {path.name for path in directory.iterdir()} == {SNAPSHOT}
+    saved = json.loads((directory / SNAPSHOT).read_text())
+    assert saved["id"] == dry_receipt["job_id"]
+    assert saved["state"] == "cancelled" and saved["confirmed"] is False
     applied = subprocess.run(
         command, check=False, input="", capture_output=True, text=True, timeout=10
     )
@@ -920,9 +927,7 @@ def test_real_http_dry_run_next_cycle_apply_non_tty_and_expiry(
     # Assert real durable expiry, not just an absent physical file.
     import sqlite3
 
-    from context_intelligence_server.blob_retention import DATABASE, METADATA
-
-    ledger = old.parents[2] / METADATA / DATABASE
+    ledger = directory / DATABASE
     assert ledger.is_file()
     with sqlite3.connect(f"file:{ledger}?mode=ro", uri=True) as db:
         assert (

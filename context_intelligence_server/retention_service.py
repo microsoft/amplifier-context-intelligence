@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -12,7 +14,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 from typing import TypeVar
 
@@ -23,7 +25,14 @@ from context_intelligence_server.blob_coordination import (
 )
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 SNAPSHOT = "current-job.json"
+SNAPSHOT_LIMIT = 65_536
+PREVIEW_SNAPSHOT_LIMIT = 1_048_576
+PREVIEW_VERSION = 2
+PREVIEW_MAX_NS = 96 * 60 * 60 * 10**9
+PREVIEW_CHECKPOINT_SECONDS = 30
+READY_NS = 15 * 60 * 10**9
 TERMINAL = {"completed", "cancelled", "failed", "interrupted"}
 
 
@@ -32,6 +41,10 @@ class JobConflict(r.RetentionError):
 
 
 class JobNotFound(r.RetentionError):
+    pass
+
+
+class JobUnavailable(r.RetentionError):
     pass
 
 
@@ -60,18 +73,63 @@ class RetentionService:
         self._lifetime: r.RootLock | None = None
         self._coordinator = None
         self._ready_deadline = 0.0
+        self._scan_deadline = 0.0
+        self._cursor = r.ScanCursor()
+        self._progress: r.PreviewProgress | None = None
+        self._mount: str | None = None
         self._last_wall = 0
+        self._loaded = False
+        self._recovery_task: asyncio.Task | None = None
 
     @classmethod
-    async def open(cls, path: Path | str) -> RetentionService:
+    async def open(
+        cls, path: Path | str, *, resume: bool = True, defer_load: bool = False
+    ) -> RetentionService:
         service = cls(path)
         try:
             await service._work(service._initialize, coordinated=False)
+            if not defer_load:
+                await service._work(service._load_snapshot, coordinated=False)
+                service._loaded = True
+                if resume:
+                    service.resume_preview()
         except BaseException:
             await service._work(service._release, coordinated=False)
             await asyncio.to_thread(service.executor.shutdown, wait=True)
             raise
         return service
+
+    def start_recovery(self) -> None:
+        """Schedule checkpoint I/O outside the server's readiness path."""
+        if self.accepting and not self._loaded and self._recovery_task is None:
+            self._recovery_task = asyncio.create_task(self._recover())
+
+    async def _recover(self) -> None:
+        if not self.accepting:
+            return
+        try:
+            await self._work(self._load_snapshot, coordinated=False)
+        except Exception as exc:  # noqa: BLE001 - Disable retention, not ingestion.
+            logger.error("Online retention checkpoint unavailable (%s)", type(exc).__name__)
+            return
+        self._loaded = True
+        self.resume_preview()
+
+    def require_loaded(self) -> None:
+        if not self._loaded:
+            if self._recovery_task is not None and self._recovery_task.done():
+                raise JobUnavailable("Online retention checkpoint could not be recovered")
+            raise JobUnavailable("Online retention is restoring its checkpoint")
+
+    def resume_preview(self) -> None:
+        """Run only after the server has acquired ownership and initialized."""
+        job = self.job
+        if self.accepting and self._loaded and self.task is None and job is not None:
+            if job["state"] == "previewing":
+                self._scan_deadline = self._deadline(job["preview_deadline_ns"])
+                self.task = asyncio.create_task(self._preview())
+            elif job["state"] == "ready":
+                self._ready_deadline = self._deadline(job["expires_ns"])
 
     async def _work(
         self,
@@ -105,7 +163,25 @@ class RetentionService:
         self._lifetime = r.RootLock(self.path, create_root=True)
         self._lifetime.__enter__()
         self.path = self._lifetime.root.path
+
+    def _load_snapshot(self) -> None:
+        assert self._lifetime is not None
+        self._mount = self._mount_token(self._lifetime.root.fd)
         self._load()
+
+    @staticmethod
+    def _mount_token(fd: int) -> str | None:
+        """Scope opaque Linux cursors to the same boot, mount namespace and mount."""
+        try:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            namespace = os.readlink("/proc/self/ns/mnt")
+            with Path(f"/proc/self/fdinfo/{fd}").open() as info:
+                for line in info:
+                    if line.startswith("mnt_id:"):
+                        return f"{boot}:{namespace}:{int(line.split(':', 1)[1])}"
+        except (OSError, ValueError):
+            pass
+        return None
 
     def _release(self) -> None:
         if self._lifetime is not None:
@@ -183,7 +259,7 @@ class RetentionService:
             try:
                 fd = os.open(
                     SNAPSHOT,
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
                     dir_fd=ledger.fd,
                 )
             except FileNotFoundError:
@@ -194,10 +270,15 @@ class RetentionService:
                     not r._regular(st)
                     or st.st_uid != os.geteuid()
                     or st.st_mode & 0o077
-                    or st.st_size > 65536
+                    or st.st_size > PREVIEW_SNAPSHOT_LIMIT
                 ):
                     raise r.RetentionError("Unsafe retention job snapshot")
-                saved = json.load(stream)
+                body = stream.read(PREVIEW_SNAPSHOT_LIMIT + 1)
+                if len(body) > PREVIEW_SNAPSHOT_LIMIT:
+                    raise r.RetentionError("Unsafe retention job snapshot")
+                saved = json.loads(body)
+            if not isinstance(saved, dict):
+                raise r.RetentionError("Invalid retention job snapshot")
             # A snapshot from another canonical root (the blob directory was copied
             # or renamed) may only be finished history. A running/cancelling job
             # there would be resumed against the wrong root, so it is rejected.
@@ -213,33 +294,182 @@ class RetentionService:
             ):
                 raise r.RetentionError("Invalid retention job snapshot")
             foreign = stored != str(self.path)
-            allowed = TERMINAL if foreign else TERMINAL | {"running", "cancelling"}
-            if saved.get("state") not in allowed:
-                raise r.RetentionError("Invalid retention job snapshot")
-            if (
-                saved.get("version") != 1
-                or saved.get("confirmed") is not True
-                or str(uuid.UUID(saved["id"])) != saved["id"]
-            ):
-                raise r.RetentionError("Invalid retention job snapshot")
-            if foreign:
-                # Ignored history must still be a well-formed report of ITS root.
-                self._validate_foreign_report(saved.get("report"), stored)
-                return
-            # Fully validated into locals before anything is published on self.
-            report = r.Report(**saved.pop("report"))
-            self.report = report
-            self.job = saved
-            if saved["state"] not in TERMINAL:
-                saved["state"] = "interrupted"
-                saved["error"] = "Server restarted; deletion was NOT resumed"
-                # Persist below only after the read-only connection is closed.
-                interrupted = True
+            if saved.get("version") == PREVIEW_VERSION:
+                rewrite = self._load_preview(saved, foreign, root)
             else:
-                interrupted = False
-        if interrupted:
+                if len(body) > SNAPSHOT_LIMIT:
+                    raise r.RetentionError("Unsafe retention job snapshot")
+                rewrite = self._load_confirmed(saved, foreign)
+        if rewrite is not None and self.accepting:
             with coordinator.lease(exclusive=True):
-                self._save()
+                # A recovery read already in flight may finish during shutdown.
+                # Do not start a new checkpoint write after it returns.
+                if self.accepting:
+                    rewrite()
+
+    def _load_confirmed(self, saved: dict, foreign: bool) -> Callable[[], None] | None:
+        allowed = TERMINAL if foreign else TERMINAL | {"running", "cancelling"}
+        if (
+            saved.get("state") not in allowed
+            or saved.get("version") != 1
+            or saved.get("confirmed") is not True
+            or str(uuid.UUID(saved["id"])) != saved["id"]
+        ):
+            raise r.RetentionError("Invalid retention job snapshot")
+        if foreign:
+            self._validate_foreign_report(saved.get("report"), saved["root"])
+            return None
+        self.report = r.Report(**saved.pop("report"))
+        self.job = saved
+        if saved["state"] not in TERMINAL:
+            saved["state"] = "interrupted"
+            saved["error"] = "Server restarted; deletion was NOT resumed"
+            return self._save
+        return None
+
+    @staticmethod
+    def _decode_cursor(raw: dict) -> r.ScanCursor:
+        if set(raw) != {field.name for field in fields(r.ScanCursor)}:
+            raise ValueError()
+        cursor = r.ScanCursor(**raw)
+        if type(cursor.done) is not bool or any(
+            type(n) is not int or not 0 <= n < 2**63
+            for n in (cursor.root_cookie, cursor.session_cookie)
+        ):
+            raise ValueError()
+        if cursor.session is not None:
+            if not isinstance(cursor.session, str) or cursor.done:
+                raise ValueError()
+            r.component(cursor.session)
+        for key in ("root_identity", "blobs_identity"):
+            pair = raw[key]
+            if pair is not None:
+                if not isinstance(pair, list) or len(pair) != 2 or any(
+                    type(n) is not int or not 0 <= n < 2**64 for n in pair
+                ):
+                    raise ValueError()
+                setattr(cursor, key, tuple(pair))
+        return cursor
+
+    def _load_preview(
+        self, saved: dict, foreign: bool, root: r.Root
+    ) -> Callable[[], None] | None:
+        """Restore only unconfirmed state, with its original cutoff and budget."""
+        try:
+            state = saved["state"]
+            if (
+                type(saved["version"]) is not int
+                or saved["confirmed"] is not False
+                or str(uuid.UUID(saved["id"])) != saved["id"]
+                or state not in {"previewing", "ready", "cancelled", "failed", "interrupted"}
+                or (foreign and state not in TERMINAL)
+            ):
+                raise ValueError()
+            started = saved["preview_started_ns"]
+            deadline = saved["preview_deadline_ns"]
+            cutoff = saved["cutoff_ns"]
+            wall = saved.pop("checkpoint_ns")
+            windows = saved["windows"]
+            if (
+                any(
+                    type(n) is not int or not 0 <= n < 2**63
+                    for n in (started, deadline, cutoff, wall, windows)
+                )
+                or not started <= wall
+                or not started < deadline <= started + PREVIEW_MAX_NS
+                or cutoff != r.cutoff_for(r.duration_ns(saved["older_than"]), started)
+                or type(saved["recovery_rows"]) is not int
+                or saved["recovery_rows"] != 0
+            ):
+                raise ValueError()
+            expires = saved.get("expires_ns")
+            if state == "ready" and (
+                type(expires) is not int
+                or not started <= expires - READY_NS <= min(wall, deadline)
+            ):
+                raise ValueError()
+            raw = saved.pop("report")
+            self._validate_foreign_report(raw, saved["root"])
+            report = r.Report(**raw)
+            if report.cutoff_ns != cutoff or report.deleted or len(report.samples) > 5:
+                raise ValueError()
+            cursor = self._decode_cursor(saved.pop("cursor"))
+            if (
+                (cursor.root_identity is None and (windows or cursor != r.ScanCursor()))
+                or (state == "ready" and not cursor.done)
+            ):
+                raise ValueError()
+            mount = saved.pop("mount")
+            if mount is not None and (not isinstance(mount, str) or len(mount) > 128):
+                raise ValueError()
+            progress = self._decode_progress(saved.pop("progress"), report, cursor)
+        except (ValueError, TypeError, AttributeError, KeyError, r.RetentionError):
+            raise r.RetentionError("Invalid preview checkpoint") from None
+        if foreign:
+            return None
+
+        saved["version"] = 1  # The public job schema is unchanged.
+        self.job, self.report, self._cursor = saved, report, cursor
+        self._progress = progress
+        self._last_wall = wall
+        if state in TERMINAL:
+            return None
+        now = time.time_ns()
+        same_mount = mount is not None and mount == self._mount
+        if now < wall:
+            saved.update(state="interrupted", error="Clock moved backwards; preview was not resumed")
+        elif state == "previewing" and now >= deadline:
+            saved.update(state="failed", error="Preview scan deadline reached")
+        elif state == "ready" and now >= expires:
+            saved.update(state="cancelled", error="Preview confirmation window expired")
+        elif (
+            same_mount and cursor.root_identity is not None
+            and cursor.root_identity != r._identity(os.fstat(root.fd))
+        ):
+            saved.update(state="interrupted", error="Blob root changed since preview")
+        elif not same_mount and state == "previewing" and windows:
+            # Never trust an old cookie on a different mount. Rebuild the
+            # estimate from completed sessions, not partial window counts.
+            self.report = r.Report(**asdict(progress.report))
+            progress.baseline = None
+            self._cursor = r.ScanCursor()
+            saved.update(windows=0, recovered_sessions=len(progress.completed))
+        else:
+            return None
+        return self._checkpoint_preview
+
+    @classmethod
+    def _decode_progress(
+        cls, raw: dict, live: r.Report, cursor: r.ScanCursor
+    ) -> r.PreviewProgress:
+        encoded = base64.b64decode(raw["completed"], validate=True)
+        size = 32  # SHA-256 binary digest
+        count, remainder = divmod(len(encoded), size)
+        if remainder or count > r.PREVIEW_SESSION_LIMIT:
+            raise ValueError()
+        completed = {encoded[i:i + size] for i in range(0, len(encoded), size)}
+        if len(completed) != count:
+            raise ValueError()
+
+        def decode_report(report: dict) -> r.Report:
+            cls._validate_foreign_report(report, live.root)
+            value = r.Report(**report)
+            if (
+                value.cutoff_ns != live.cutoff_ns
+                or value.deleted
+                or len(value.samples) > 5
+                or any(getattr(value, k) > getattr(live, k) for k in r.PREVIEW_COUNTERS)
+            ):
+                raise ValueError()
+            return value
+
+        stable = decode_report(raw["report"])
+        baseline = raw["baseline"]
+        if baseline is not None and (cursor.session is None or count >= r.PREVIEW_SESSION_LIMIT):
+            raise ValueError()
+        return r.PreviewProgress(
+            stable, completed, None if baseline is None else decode_report(baseline)
+        )
 
     def _save(self) -> None:
         """Atomic, durable ONE snapshot; called only for confirmed jobs under EX."""
@@ -247,16 +477,46 @@ class RetentionService:
         assert job is not None and job["confirmed"]
         assert report is not None
         saved = {**job, **(self._terminal or {}), "report": asdict(report)}
+        self._persist(saved)
+
+    def _save_preview(
+        self, job: dict, report: r.Report, cursor: r.ScanCursor, progress: r.PreviewProgress
+    ) -> None:
+        assert job["confirmed"] is False
+        self._persist({
+            **job, "version": PREVIEW_VERSION, "checkpoint_ns": self._last_wall,
+            "mount": self._mount, "report": asdict(report), "cursor": asdict(cursor),
+            "progress": {
+                "completed": base64.b64encode(b"".join(progress.completed)).decode("ascii"),
+                "report": asdict(progress.report),
+                "baseline": asdict(progress.baseline) if progress.baseline is not None else None,
+            },
+        })
+
+    def _checkpoint_preview(self) -> None:
+        assert self.job is not None and self.report is not None
+        assert self._progress is not None
+        self._save_preview(self.job, self.report, self._cursor, self._progress)
+
+    def _persist(self, saved: dict) -> None:
         body = json.dumps(saved, separators=(",", ":")).encode()
+        limit = PREVIEW_SNAPSHOT_LIMIT if saved["version"] == PREVIEW_VERSION else SNAPSHOT_LIMIT
+        if len(body) > limit:
+            raise r.RetentionError("Retention job checkpoint exceeds size limit")
         with r.Root(self.path) as root:
             try:
                 os.mkdir(r.METADATA, 0o700, dir_fd=root.fd)
-                os.fsync(root.fd)
             except FileExistsError:
-                pass
+                created = False
+            else:
+                created = True
             # Validate metadata without requiring writable ledger recovery.
             with self._metadata(root) as ledger:
                 assert ledger.fd is not None
+                if created or saved["version"] == PREVIEW_VERSION:
+                    # Retry parent sync even if an earlier preview attempt
+                    # created this directory but did not persist its entry.
+                    os.fsync(root.fd)
                 self._write_snapshot(ledger, body)
 
     @staticmethod
@@ -266,7 +526,7 @@ class RetentionService:
         # A prior crash may leave this private regular file. Never follow it.
         fd = os.open(
             name,
-            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
             0o600,
             dir_fd=ledger.fd,
         )
@@ -284,6 +544,7 @@ class RetentionService:
         ledger._check()
 
     def status(self, job_id: str | None = None) -> dict:
+        self.require_loaded()
         job, report = self.job, self.report
         if job is None or (job_id is not None and job["id"] != job_id):
             raise JobNotFound("No matching current blob-prune job")
@@ -298,19 +559,33 @@ class RetentionService:
             )
         self._last_wall = now
 
+    @staticmethod
+    def _deadline(until_ns: int) -> float:
+        return time.monotonic() + max(0, until_ns - time.time_ns()) / 10**9
+
+    @staticmethod
+    def _expired(deadline: float, until_ns: int) -> bool:
+        return time.monotonic() >= deadline or time.time_ns() >= until_ns
+
     async def preview(self, older_than: str) -> dict:
+        self.require_loaded()
         async with self.guard:
             if not self.accepting:
                 raise JobConflict("Server is shutting down")
+            current = self.job
+            expired_ready = (
+                current is not None and current["state"] == "ready"
+                and self._expired(self._ready_deadline, current["expires_ns"])
+            )
             if (self.task is not None and not self.task.done()) or (
-                self.job is not None and self.job["state"] not in TERMINAL
+                current is not None and current["state"] not in TERMINAL and not expired_ready
             ):
                 raise JobConflict("Cancel the current preview/job before replacing it")
             started = time.time_ns()
             cutoff = r.cutoff_for(r.duration_ns(older_than), started)
             self._last_wall = started
-            self.report = r.Report(str(self.path), cutoff)
-            self.job = {
+            report, cursor = r.Report(str(self.path), cutoff), r.ScanCursor()
+            job = {
                 "version": 1,
                 "id": str(uuid.uuid4()),
                 "root": str(self.path),
@@ -319,17 +594,39 @@ class RetentionService:
                 "older_than": older_than,
                 "cutoff_ns": cutoff,
                 "preview_started_ns": started,
+                "preview_deadline_ns": started + PREVIEW_MAX_NS,
                 "error": None,
                 "phase": "scan",
                 "windows": 0,
                 "recovery_rows": 0,
                 "preview_kind": "live estimate; apply rescans the frozen cutoff",
             }
-            self.cancel_requested.clear()
-            self.task = asyncio.create_task(self._preview())
-            return self.status()
+            # Publish the UUID only once the initial checkpoint is durable.
+            # A cancelled requester must not leave a durable job with no task.
+            admission = asyncio.create_task(self._admit_preview(job, report, cursor))
+            try:
+                return await asyncio.shield(admission)
+            except asyncio.CancelledError:
+                await admission
+                raise
+
+    async def _admit_preview(
+        self, job: dict, report: r.Report, cursor: r.ScanCursor
+    ) -> dict:
+        progress = r.PreviewProgress(r.Report(report.root, report.cutoff_ns))
+        await self._work(
+            lambda: self._save_preview(job, report, cursor, progress), exclusive=True
+        )
+        self.job, self.report, self._cursor = job, report, cursor
+        self._progress = progress
+        self._scan_deadline = self._deadline(job["preview_deadline_ns"])
+        self.cancel_requested.clear()
+        self.task = asyncio.create_task(self._preview())
+        return self.status()
 
     def _validate_preview(self) -> None:
+        if not self.accepting or self.cancel_requested.is_set():
+            return
         report = self.report
         assert report is not None
         try:
@@ -346,18 +643,42 @@ class RetentionService:
     async def _scan(self, *, applying: bool) -> None:
         job, report = self.job, self.report
         assert job is not None and report is not None
-        cursor = r.ScanCursor()
+        cursor = r.ScanCursor() if applying else self._cursor
+        checkpoint_at = time.monotonic() + PREVIEW_CHECKPOINT_SECONDS
+
+        def scan_window() -> list[r.Candidate] | None:
+            # Time may have passed while queued for the filesystem lease.
+            if not applying:
+                if not self.accepting or self.cancel_requested.is_set():
+                    return None
+                if self._expired(self._scan_deadline, job["preview_deadline_ns"]):
+                    raise r.RetentionError("Preview scan deadline reached")
+            return r.scan_window(
+                self.path,
+                cursor,
+                report,
+                job["preview_started_ns"],
+                **({} if applying else {"progress": self._progress}),
+            )
+
+        def checkpoint() -> None:
+            if self.accepting and not self.cancel_requested.is_set():
+                self._checkpoint_preview()
+
         while not cursor.done and not self.cancel_requested.is_set():
             self._clock()
-            items = await self._work(
-                lambda: r.scan_window(
-                    self.path,
-                    cursor,
-                    report,
-                    job["preview_started_ns"],
-                )
-            )
+            if not applying:
+                if not self.accepting:
+                    break
+                if self._expired(self._scan_deadline, job["preview_deadline_ns"]):
+                    raise r.RetentionError("Preview scan deadline reached")
+            items = await self._work(scan_window)
+            if items is None:
+                break
             job["windows"] += 1
+            if not applying and self.accepting and time.monotonic() >= checkpoint_at:
+                await self._work(checkpoint, exclusive=True)
+                checkpoint_at = time.monotonic() + PREVIEW_CHECKPOINT_SECONDS
             if applying and items and not self.cancel_requested.is_set():
                 await self._batch(items)
             else:
@@ -367,18 +688,52 @@ class RetentionService:
         job = self.job
         assert job is not None
         try:
-            await self._work(self._validate_preview)
+            if self.accepting and not self.cancel_requested.is_set():
+                await self._work(self._validate_preview)
             await self._scan(applying=False)
-            if self.cancel_requested.is_set():
-                job["state"] = "cancelled"
-            else:
-                job["state"] = "ready"
-                job["phase"] = "ready"
-                self._ready_deadline = time.monotonic() + 900
-                job["expires_ns"] = time.time_ns() + 900 * 10**9
+            self._clock()
+            if self._expired(self._scan_deadline, job["preview_deadline_ns"]):
+                raise r.RetentionError("Preview scan deadline reached")
         except Exception as exc:  # noqa: BLE001 - Fail the preview without exposing arbitrary error text.
-            job["state"] = "failed"
-            job["error"] = self._error(exc)
+            outcome = {"state": "failed", "error": self._error(exc)}
+        else:
+            outcome = {}
+        async with self.guard:
+            if self.cancel_requested.is_set():
+                outcome = {"state": "cancelled", "phase": "finished", "error": None}
+            elif not self.accepting:
+                # No shutdown-only write: the previous atomic checkpoint is
+                # sufficient, even if it is the initial (empty) one.
+                return
+            elif not outcome:
+                expires = self._last_wall + READY_NS
+                outcome = {"state": "ready", "phase": "ready", "expires_ns": expires}
+                self._ready_deadline = self._deadline(expires)
+            await self._finish_preview(outcome)
+
+    async def _finish_preview(self, outcome: dict) -> None:
+        """Checkpoint before publishing ready, cancel, or failure."""
+        job, report = self.job, self.report
+        progress = self._progress
+        assert job is not None and report is not None and progress is not None
+
+        def save() -> bool:
+            if not self.accepting and outcome["state"] != "cancelled":
+                return False
+            self._save_preview({**job, **outcome}, report, self._cursor, progress)
+            return True
+
+        try:
+            if not await self._work(save, exclusive=True):
+                return
+        except Exception as exc:  # noqa: BLE001 - Never certify a failed checkpoint.
+            if outcome["state"] == "cancelled":
+                # The old snapshot may still be current. Keep this UUID
+                # retryable and block confirmation while cancellation is pending.
+                job["error"] = "Cancellation checkpoint unavailable; cancellation not confirmed"
+                return
+            outcome = {"state": "failed", "error": f"Checkpoint failed: {self._error(exc)}"}
+        job.update(outcome)
 
     @staticmethod
     def _error(exc: Exception) -> str:
@@ -396,18 +751,16 @@ class RetentionService:
             assert job is not None
             if not self.accepting or job["state"] != "ready":
                 raise JobConflict("Only a current ready preview may start")
+            if self.cancel_requested.is_set():
+                raise JobConflict("Preview cancellation is pending")
             if confirmation != "prune":
                 raise JobConflict("Exact confirmation 'prune' is required")
             try:
                 self._clock()
             except r.RetentionError as exc:
-                job["state"] = "failed"
-                job["error"] = str(exc)
+                await self._finish_preview({"state": "failed", "error": str(exc)})
                 raise JobConflict(str(exc)) from exc
-            if (
-                time.monotonic() >= self._ready_deadline
-                or time.time_ns() >= job["expires_ns"]
-            ):
+            if self._expired(self._ready_deadline, job["expires_ns"]):
                 raise JobConflict(
                     "Preview expired; cancel it and request a new preview"
                 )
@@ -435,7 +788,7 @@ class RetentionService:
         job = self.job
         assert job is not None
         try:
-            # Consent precedes metadata; checkpoint precedes ledger recovery/unlink.
+            # Consent and its checkpoint precede writable ledger recovery/unlink.
             await self._work(self._save, exclusive=True)
             self.report = r.Report(str(self.path), job["cutoff_ns"])
 
@@ -497,18 +850,36 @@ class RetentionService:
             job = self.job
             assert job is not None
             # The outcome is already decided while its final checkpoint is in flight.
-            if job["state"] not in TERMINAL and self._terminal is None:
-                self.cancel_requested.set()
-                if job["state"] == "ready":
-                    job["state"] = "cancelled"
-                else:
-                    job["state"] = "cancelling"
-            return self.status()
+            if job["state"] in TERMINAL or self._terminal is not None:
+                return self.status()
+            self.cancel_requested.set()
+            if job["confirmed"]:
+                job["state"] = "cancelling"
+                return self.status()
+            task = self.task
+            if job["state"] == "ready" or task is None or task.done():
+                await self._finish_preview({"state": "cancelled", "phase": "finished", "error": None})
+                return self._preview_cancel_status(job_id)
+        # Wait outside the guard for the admitted scan window and persistence.
+        await asyncio.shield(task)
+        return self._preview_cancel_status(job_id)
+
+    def _preview_cancel_status(self, job_id: str) -> dict:
+        status = self.status(job_id)
+        if status["state"] != "cancelled":
+            raise JobUnavailable("Preview cancellation checkpoint unavailable; check this UUID")
+        return status
 
     async def stop(self) -> None:
+        # Close admission before waiting for any operation that holds the guard.
         self.accepting = False
-        if self.job is not None:
-            await self.cancel(self.job["id"])
+        async with self.guard:
+            if (
+                self.job is not None and self.job["confirmed"]
+                and self.job["state"] not in TERMINAL and self._terminal is None
+            ):
+                self.cancel_requested.set()
+                self.job["state"] = "cancelling"
         if self.task is not None:
             await asyncio.shield(self.task)
 
@@ -516,6 +887,8 @@ class RetentionService:
         if self.closed:
             return
         await self.stop()
+        if self._recovery_task is not None:
+            await asyncio.shield(self._recovery_task)
         await wait_filesystem()
         # Join the real maintenance thread before dropping external exclusion.
         # Drainers have stopped submitting and ordinary I/O has finished, so the

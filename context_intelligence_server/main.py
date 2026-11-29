@@ -2153,10 +2153,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         async with _identity_lifespan(app, settings):
             # Worker-local (not the pre-fork gunicorn arbiter): hold until all
             # drainers and drivers finish shutdown, including startup recovery.
-            service = await RetentionService.open(settings.blob_path)
+            service = await RetentionService.open(settings.blob_path, defer_load=True)
             app.state.retention_service = service
             try:
                 async with _server_lifespan(app):
+                    service.start_recovery()
                     try:
                         yield
                     finally:

@@ -10,6 +10,11 @@ integrated with the Amplifier CLI so sessions are automatically captured.
 
 ### Online: keep ingestion available
 
+Manual retention uses the server API. It does not set up an Azure job or run on a
+schedule. Check the coordination requirements below before applying.
+Platform compatibility is a deployment-owner check, not a
+storage qualification exercise to repeat at each run.
+
 ```bash
 context-intelligence-server blobs prune --online --older-than 30d
 # Confirm the returned ready preview, using its printed UUID:
@@ -33,17 +38,19 @@ loopback HTTP on the configured server port. Plain HTTP credentials are allowed
 only for loopback addresses/`localhost`; remote credentials require HTTPS.
 Redirects and ambient HTTP proxies are not used.
 
-1. Preview starts a server-owned background scan and polls for up to 120 seconds.
-   Status remains available during a slow scan. Preview writes no metadata,
-   reads no payload bodies, and does not touch graph or queue state.
+1. Save the UUID printed by the preview command and check it with `prune-status`.
+   The CLI polls for up to 120 seconds; this does not stop the server scan. While
+   it is `previewing`, counts are provisional. Only a `ready` result can be
+   confirmed. Preview writes a bounded job checkpoint, but does not read or
+   delete blob payloads, write the expiry ledger, or touch graph or queue state.
 2. Read the **live estimate**, not an immutable file manifest. The server freezes
    the cutoff and preview start time. Apply rescans that cutoff; new, replaced,
    or changed files after preview are retained using `ctime_ns` plus exact
    device/inode/size/mtime/ctime checks. Backward clock movement fails the job.
 3. For `--apply`, type exactly **`prune`** at a real terminal. There is no `--yes`.
    Declining cancels the preview and deletes nothing. A ready preview expires
-   after 15 minutes. One current job is allowed per canonical root; cancel it
-   before requesting a replacement.
+   after 15 minutes. One current job is allowed per canonical root. Cancel an
+   active preview by its UUID before starting another.
 4. Apply runs in the **server background**. Disconnecting or interrupting the
    client does **not** cancel confirmed work. Use these commands to inspect,
    cancel after the current durable batch, or confirm the same preview after a
@@ -60,6 +67,26 @@ status includes root, cutoff, counts/errors, phase, scan windows, recovery rows,
 and at most five sample URIs. States are `previewing`, `ready`, `running`,
 `cancelling`, `completed`, `cancelled`, `failed`, and `interrupted`. Counts during
 apply describe the rescan and actual deletion; they need not equal the preview.
+
+**Monitoring after replacement.** Keep querying the same UUID. Retention
+restores in the background; it does not gate HTTP startup. The prune endpoints
+return `503` while restoring or if the checkpoint cannot be recovered. A `503`
+is not a missing job; don't start a replacement on that basis. The server saves
+the original cutoff, UUID and scan deadline, and checkpoints progress about
+every 30 seconds at scan-window boundaries. On the same mount it resumes from
+the last checkpoint. On a different mount it enumerates again but retains the
+counts for up to 16,384 checkpointed sessions. The partial session and any
+sessions beyond that cap are rescanned; the scan-window count can reset and
+`recovered_sessions` reports the number carried forward. The checkpoint is
+capped at 1 MiB, plus at most one equally bounded temporary file for atomic
+replacement. This bounds live checkpoint contents, not provider snapshots or
+other disk usage. The preview stops submitting scan windows after 96 hours
+from creation, including downtime. Restart does not change the saved deadline
+or original 15-minute approval window; enforcement across replicas assumes
+a correct clock. Graceful shutdown does not add a final preview write. Already
+submitted filesystem work can still delay shutdown. A `404` is **not** proof
+of completion: the UUID is not current on that server. Verify the endpoint,
+server version and state volume before starting a replacement.
 
 A confirmed job reports `completed` (or `cancelled`/`failed`) only after its final
 checkpoint has fully succeeded. While that last save is in flight, status stays
@@ -96,12 +123,15 @@ nonpending rows, and filter in memory; the eight-column ledger is not migrated,
 reindexed, loaded in full, or switched to WAL.
 
 This process-local lease does **not** coordinate a separate writer process.
+Use exactly one retention checkpoint writer per canonical blob root, including
+across replicas; different server state roots do not exclude a shared blob root.
 Stop any external/old writers through their service manager before online apply.
 There is no standalone writer bypass. The lifetime shared external flock remains
 held between batches, so the offline exclusive CLI still refuses while the server
 is running. Online mode never upgrades that flock.
 
-After confirmation, the server durably writes one versioned current-job snapshot
+After confirmation, the server replaces the preview checkpoint with one
+confirmed current-job snapshot
 in the private expiry directory **before** deletion and checkpoints between
 batches. Journal-before-unlink and pinned-directory fsync-before-completion
 preserve expiry durability. On restart, an unfinished confirmed snapshot becomes
@@ -109,6 +139,10 @@ preserve expiry durability. On restart, an unfinished confirmed snapshot becomes
 new preview to recover eligible pending records. Shutdown rejects new jobs,
 finishes an admitted batch, quiesces drainers, waits for actual filesystem
 operations/maintenance-thread exit, and only then releases the lifetime flock.
+The state volume must survive replica replacement. A binary that predates
+preview checkpointing cannot read the new preview snapshot format; account for
+the snapshot in any rollback plan. Do not delete the expiry ledger to clear a
+preview.
 The online API does not schedule itself or restart ingestion. Graph/session and
 queue state are never pruned. Nightly scheduling is a separate, explicit opt-in
 client command described below.
