@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ T = TypeVar("T")
 logger = logging.getLogger(__name__)
 SNAPSHOT = "current-job.json"
 SNAPSHOT_LIMIT = 65_536
+PREVIEW_SNAPSHOT = "current-preview.json"
 PREVIEW_SNAPSHOT_LIMIT = 1_048_576
 PREVIEW_VERSION = 2
 PREVIEW_MAX_NS = 96 * 60 * 60 * 10**9
@@ -77,6 +79,8 @@ class RetentionService:
         self._cursor = r.ScanCursor()
         self._progress: r.PreviewProgress | None = None
         self._mount: str | None = None
+        self._confirmed_base: str | None = None
+        self._confirmation_uncertain = False
         self._last_wall = 0
         self._loaded = False
         self._recovery_task: asyncio.Task | None = None
@@ -116,6 +120,8 @@ class RetentionService:
         self.resume_preview()
 
     def require_loaded(self) -> None:
+        if self._confirmation_uncertain:
+            raise JobUnavailable("Confirmation checkpoint uncertain; restart to recover")
         if not self._loaded:
             if self._recovery_task is not None and self._recovery_task.done():
                 raise JobUnavailable("Online retention checkpoint could not be recovered")
@@ -246,68 +252,127 @@ class RetentionService:
         ):
             raise r.RetentionError("Invalid retention job snapshot")
 
+    @staticmethod
+    def _read_snapshot(ledger: r.Ledger, name: str, limit: int) -> bytes | None:
+        if ledger.fd is None:
+            return None
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=ledger.fd,
+            )
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if (
+                not r._regular(st)
+                or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077
+                or st.st_size > limit
+            ):
+                raise r.RetentionError("Unsafe retention job snapshot")
+            body = stream.read(limit + 1)
+            if len(body) > limit:
+                raise r.RetentionError("Unsafe retention job snapshot")
+            return body
+
+    def _decode_snapshot(self, body: bytes) -> tuple[dict, bool]:
+        saved = json.loads(body)
+        if not isinstance(saved, dict):
+            raise r.RetentionError("Invalid retention job snapshot")
+        # Never resolve or open a snapshot's stored root. A foreign snapshot
+        # may only be finished history.
+        stored = saved.get("root")
+        if (
+            not isinstance(stored, str)
+            or not stored
+            or "\x00" in stored
+            or not os.path.isabs(stored)
+        ):
+            raise r.RetentionError("Invalid retention job snapshot")
+        return saved, stored != str(self.path)
+
     def _load(self) -> None:
         coordinator = self._coordinator
         assert coordinator is not None
+        rewrite = None
+        migrate = False
         with (
             coordinator.lease(),
             r.Root(self.path) as root,
             self._metadata(root) as ledger,
         ):
-            if ledger.fd is None:
-                return
-            try:
-                fd = os.open(
-                    SNAPSHOT,
-                    os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    dir_fd=ledger.fd,
-                )
-            except FileNotFoundError:
-                return
-            with os.fdopen(fd, "rb") as stream:
-                st = os.fstat(stream.fileno())
+            # Allow the prerelease's larger v2-in-v1 slot only for migration.
+            current = self._read_snapshot(ledger, SNAPSHOT, PREVIEW_SNAPSHOT_LIMIT)
+            preview = self._read_snapshot(ledger, PREVIEW_SNAPSHOT, PREVIEW_SNAPSHOT_LIMIT)
+            confirmed, report, fingerprint = None, None, None
+            if current is not None:
+                saved, foreign = self._decode_snapshot(current)
+                if saved.get("version") == PREVIEW_VERSION:
+                    if preview is not None or "confirmed_base_sha256" in saved:
+                        raise r.RetentionError("Conflicting retention checkpoints")
+                    migrate, preview = True, current
+                else:
+                    if len(current) > SNAPSHOT_LIMIT:
+                        raise r.RetentionError("Unsafe retention job snapshot")
+                    report = self._decode_confirmed(saved, foreign)
+                    confirmed, fingerprint = saved, hashlib.sha256(current).hexdigest()
+            if preview is not None:
+                saved, foreign = self._decode_snapshot(preview)
+                # A migrated prerelease preview implicitly observed no v1 file.
+                base = saved.pop("confirmed_base_sha256", None)
                 if (
-                    not r._regular(st)
-                    or st.st_uid != os.geteuid()
-                    or st.st_mode & 0o077
-                    or st.st_size > PREVIEW_SNAPSHOT_LIMIT
+                    saved.get("version") != PREVIEW_VERSION
+                    or saved.get("confirmed") is not False
+                    or not isinstance(saved.get("id"), str)
+                    or (
+                        base is not None and (
+                            not isinstance(base, str)
+                            or len(base) != 64
+                            or any(c not in "0123456789abcdef" for c in base)
+                            or confirmed is None
+                        )
+                    )
                 ):
-                    raise r.RetentionError("Unsafe retention job snapshot")
-                body = stream.read(PREVIEW_SNAPSHOT_LIMIT + 1)
-                if len(body) > PREVIEW_SNAPSHOT_LIMIT:
-                    raise r.RetentionError("Unsafe retention job snapshot")
-                saved = json.loads(body)
-            if not isinstance(saved, dict):
-                raise r.RetentionError("Invalid retention job snapshot")
-            # A snapshot from another canonical root (the blob directory was copied
-            # or renamed) may only be finished history. A running/cancelling job
-            # there would be resumed against the wrong root, so it is rejected.
-            # The stored root is only ever compared as a string: a malformed value
-            # must fail closed here, never be treated as "some other root". It is
-            # never resolved, opened or required to exist (the old root is gone).
-            stored = saved.get("root")
-            if (
-                not isinstance(stored, str)
-                or not stored
-                or "\x00" in stored
-                or not os.path.isabs(stored)
-            ):
-                raise r.RetentionError("Invalid retention job snapshot")
-            foreign = stored != str(self.path)
-            if saved.get("version") == PREVIEW_VERSION:
-                rewrite = self._load_preview(saved, foreign, root)
-            else:
-                if len(body) > SNAPSHOT_LIMIT:
-                    raise r.RetentionError("Unsafe retention job snapshot")
-                rewrite = self._load_confirmed(saved, foreign)
-        if rewrite is not None and self.accepting:
+                    raise r.RetentionError("Invalid preview checkpoint")
+                # A same-ID confirmation always wins. A changed v1 file also
+                # wins: the previous release may have run and confirmed its own
+                # job in the meantime. Neither case depends on timestamps.
+                if base == fingerprint and (
+                    confirmed is None or confirmed["id"] != saved["id"]
+                ):
+                    self._confirmed_base = base
+                    rewrite = self._load_preview(saved, foreign, root)
+            if self.job is None and report is not None:
+                assert confirmed is not None
+                self.job, self.report = confirmed, report
+                if confirmed["state"] not in TERMINAL:
+                    confirmed.update(
+                        state="interrupted", error="Server restarted; deletion was NOT resumed"
+                    )
+                    rewrite = self._save
+        if (migrate or rewrite is not None) and self.accepting:
             with coordinator.lease(exclusive=True):
                 # A recovery read already in flight may finish during shutdown.
                 # Do not start a new checkpoint write after it returns.
                 if self.accepting:
-                    rewrite()
+                    if migrate:
+                        # One atomic rename: never leave a second authoritative
+                        # copy, and never move an unvalidated checkpoint.
+                        with r.Root(self.path) as root, self._metadata(root) as ledger:
+                            assert ledger.fd is not None
+                            os.rename(
+                                SNAPSHOT, PREVIEW_SNAPSHOT,
+                                src_dir_fd=ledger.fd, dst_dir_fd=ledger.fd,
+                            )
+                            os.fsync(ledger.fd)
+                            ledger._check()
+                    if rewrite is not None:
+                        rewrite()
 
-    def _load_confirmed(self, saved: dict, foreign: bool) -> Callable[[], None] | None:
+    def _decode_confirmed(self, saved: dict, foreign: bool) -> r.Report | None:
         allowed = TERMINAL if foreign else TERMINAL | {"running", "cancelling"}
         if (
             saved.get("state") not in allowed
@@ -319,13 +384,7 @@ class RetentionService:
         if foreign:
             self._validate_foreign_report(saved.get("report"), saved["root"])
             return None
-        self.report = r.Report(**saved.pop("report"))
-        self.job = saved
-        if saved["state"] not in TERMINAL:
-            saved["state"] = "interrupted"
-            saved["error"] = "Server restarted; deletion was NOT resumed"
-            return self._save
-        return None
+        return r.Report(**saved.pop("report"))
 
     @staticmethod
     def _decode_cursor(raw: dict) -> r.ScanCursor:
@@ -472,12 +531,14 @@ class RetentionService:
         )
 
     def _save(self) -> None:
-        """Atomic, durable ONE snapshot; called only for confirmed jobs under EX."""
+        """Persist confirmed progress in the previous release's format under EX."""
         job, report = self.job, self.report
         assert job is not None and job["confirmed"]
         assert report is not None
-        saved = {**job, **(self._terminal or {}), "report": asdict(report)}
-        self._persist(saved)
+        self._save_confirmed({**job, **(self._terminal or {})}, report)
+
+    def _save_confirmed(self, job: dict, report: r.Report) -> None:
+        self._persist({**job, "report": asdict(report)})
 
     def _save_preview(
         self, job: dict, report: r.Report, cursor: r.ScanCursor, progress: r.PreviewProgress
@@ -485,6 +546,7 @@ class RetentionService:
         assert job["confirmed"] is False
         self._persist({
             **job, "version": PREVIEW_VERSION, "checkpoint_ns": self._last_wall,
+            "confirmed_base_sha256": self._confirmed_base,
             "mount": self._mount, "report": asdict(report), "cursor": asdict(cursor),
             "progress": {
                 "completed": base64.b64encode(b"".join(progress.completed)).decode("ascii"),
@@ -500,7 +562,8 @@ class RetentionService:
 
     def _persist(self, saved: dict) -> None:
         body = json.dumps(saved, separators=(",", ":")).encode()
-        limit = PREVIEW_SNAPSHOT_LIMIT if saved["version"] == PREVIEW_VERSION else SNAPSHOT_LIMIT
+        preview = saved["version"] == PREVIEW_VERSION
+        limit = PREVIEW_SNAPSHOT_LIMIT if preview else SNAPSHOT_LIMIT
         if len(body) > limit:
             raise r.RetentionError("Retention job checkpoint exceeds size limit")
         with r.Root(self.path) as root:
@@ -513,15 +576,15 @@ class RetentionService:
             # Validate metadata without requiring writable ledger recovery.
             with self._metadata(root) as ledger:
                 assert ledger.fd is not None
-                if created or saved["version"] == PREVIEW_VERSION:
+                if created or preview:
                     # Retry parent sync even if an earlier preview attempt
                     # created this directory but did not persist its entry.
                     os.fsync(root.fd)
-                self._write_snapshot(ledger, body)
+                self._write_snapshot(ledger, body, PREVIEW_SNAPSHOT if preview else SNAPSHOT)
 
     @staticmethod
-    def _write_snapshot(ledger: r.Ledger, body: bytes) -> None:
-        name = "current-job.tmp"
+    def _write_snapshot(ledger: r.Ledger, body: bytes, snapshot: str) -> None:
+        name = snapshot.removesuffix(".json") + ".tmp"
         assert ledger.fd is not None
         # A prior crash may leave this private regular file. Never follow it.
         fd = os.open(
@@ -539,7 +602,7 @@ class RetentionService:
             stream.flush()
             os.fsync(stream.fileno())
         ledger._check()
-        os.replace(name, SNAPSHOT, src_dir_fd=ledger.fd, dst_dir_fd=ledger.fd)
+        os.replace(name, snapshot, src_dir_fd=ledger.fd, dst_dir_fd=ledger.fd)
         os.fsync(ledger.fd)
         ledger._check()
 
@@ -568,8 +631,8 @@ class RetentionService:
         return time.monotonic() >= deadline or time.time_ns() >= until_ns
 
     async def preview(self, older_than: str) -> dict:
-        self.require_loaded()
         async with self.guard:
+            self.require_loaded()
             if not self.accepting:
                 raise JobConflict("Server is shutting down")
             current = self.job
@@ -614,9 +677,16 @@ class RetentionService:
         self, job: dict, report: r.Report, cursor: r.ScanCursor
     ) -> dict:
         progress = r.PreviewProgress(r.Report(report.root, report.cutoff_ns))
-        await self._work(
-            lambda: self._save_preview(job, report, cursor, progress), exclusive=True
-        )
+
+        def admit() -> None:
+            with r.Root(self.path) as root, self._metadata(root) as ledger:
+                current = self._read_snapshot(ledger, SNAPSHOT, SNAPSHOT_LIMIT)
+            self._confirmed_base = (
+                None if current is None else hashlib.sha256(current).hexdigest()
+            )
+            self._save_preview(job, report, cursor, progress)
+
+        await self._work(admit, exclusive=True)
         self.job, self.report, self._cursor = job, report, cursor
         self._progress = progress
         self._scan_deadline = self._deadline(job["preview_deadline_ns"])
@@ -764,11 +834,28 @@ class RetentionService:
                 raise JobConflict(
                     "Preview expired; cancel it and request a new preview"
                 )
-            job["confirmed"] = True
-            job["state"] = "running"
-            job["phase"] = "checkpoint"
-            self.task = asyncio.create_task(self._apply())
-            return self.status()
+            # Do not acknowledge consent until v1 durably supersedes the old
+            # ready preview. A lost requester must not interrupt this handoff.
+            confirmation_task = asyncio.create_task(self._confirm(job))
+            try:
+                return await asyncio.shield(confirmation_task)
+            except asyncio.CancelledError:
+                await confirmation_task
+                raise
+
+    async def _confirm(self, job: dict) -> dict:
+        report = self.report
+        assert report is not None
+        confirmed = {**job, "confirmed": True, "state": "running", "phase": "checkpoint"}
+        try:
+            await self._work(lambda: self._save_confirmed(confirmed, report), exclusive=True)
+        except Exception as exc:  # noqa: BLE001 - A post-replace failure is ambiguous.
+            logger.error("Retention confirmation checkpoint unavailable (%s)", type(exc).__name__)
+            self._confirmation_uncertain = True
+            raise JobUnavailable("Confirmation checkpoint uncertain; restart to recover") from exc
+        self.job = confirmed
+        self.task = asyncio.create_task(self._apply())
+        return self.status()
 
     async def _batch(self, items: list[r.Candidate], *, recovery: bool = False) -> None:
         # Already admitted work finishes before cancellation is honored.
@@ -788,8 +875,7 @@ class RetentionService:
         job = self.job
         assert job is not None
         try:
-            # Consent and its checkpoint precede writable ledger recovery/unlink.
-            await self._work(self._save, exclusive=True)
+            # _confirm durably recorded consent before this task was started.
             self.report = r.Report(str(self.path), job["cutoff_ns"])
 
             # Writable open recovers a genuine hot rollback journal only here.

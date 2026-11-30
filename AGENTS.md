@@ -255,11 +255,13 @@ the lifetime shared flock or allow separate-process writers to bypass it. Online
 scan cookies require 64-bit Linux; offline mode stays portable. No descriptor or
 lease crosses a scan yield, and recovery pages filter at most 512 PRIMARY KEY
 rows in memory, not SQL-filtered full scans. Resume only the unconfirmed preview,
-under its original scan deadline and ready expiry. Persist one bounded checkpoint
-per root; do not reuse directory offsets after a remount or renew a deadline on
-restart. Confirmed snapshots checkpoint before deletion; unfinished confirmed
-jobs are interrupted on restart, NEVER auto-resumed. Public `completed` only after the
-final `_save` fully succeeds (stay `running`/`finalizing` until then); a post-replace
+under its original scan deadline and ready expiry. Persist unconfirmed state in
+`current-preview.json`; keep `current-job.json` readable by the previous release.
+Do not reuse directory offsets after a remount or renew a deadline on restart.
+Confirmation must durably supersede the preview before acknowledgement or
+deletion. Unfinished confirmed jobs are interrupted on restart, NEVER auto-resumed.
+Public `completed` only after the final `_save` fully succeeds (stay
+`running`/`finalizing` until then); a post-replace
 directory fsync failure reports `failed` yet a reopen may still read the replaced
 terminal snapshot, an uncertain outcome that is not a durability guarantee. Shutdown
 must finish maintenance and drainers/real I/O before releasing external exclusion.

@@ -35,10 +35,12 @@ from context_intelligence_server.blob_store import AsyncDiskBlobStore
 from context_intelligence_server.retention_client import ClientError, RetentionClient
 from context_intelligence_server.retention_scheduler import run_scheduled
 from context_intelligence_server.retention_service import (
+    PREVIEW_SNAPSHOT,
     SNAPSHOT,
     TERMINAL,
     JobConflict,
     JobNotFound,
+    JobUnavailable,
     RetentionService,
 )
 from context_intelligence_server.routers.admin import require_admin, router
@@ -465,8 +467,10 @@ def _assert_preview_only_checkpoint(root: Path, before: dict) -> dict:
     assert _preview_data_state(root) == before
     directory = root / r.METADATA
     # No expiry DB, rollback journal, payload copies or leftover temporary file.
-    assert {str(p.relative_to(directory)) for p in directory.rglob("*")} == {SNAPSHOT}
-    checkpoint = directory / SNAPSHOT
+    assert {str(p.relative_to(directory)) for p in directory.rglob("*")} == {
+        PREVIEW_SNAPSHOT
+    }
+    checkpoint = directory / PREVIEW_SNAPSHOT
     assert checkpoint.stat().st_mode & 0o077 == 0
     saved = json.loads(checkpoint.read_text())
     assert saved["confirmed"] is False and saved["report"]["deleted"] == 0
@@ -641,7 +645,7 @@ async def test_preview_progress_cap_does_not_limit_scan(preview_tree, monkeypatc
         assert saved["report"]["files"] == 75 and saved["report"]["retained"] == 9
         assert saved["progress"]["report"]["files"] == 25
         assert saved["progress"]["baseline"] is None
-        assert (root / r.METADATA / SNAPSHOT).stat().st_size <= (
+        assert (root / r.METADATA / PREVIEW_SNAPSHOT).stat().st_size <= (
             retention_service.PREVIEW_SNAPSHOT_LIMIT
         )
     finally:
@@ -665,7 +669,7 @@ def test_preview_checkpoint_reuses_one_bounded_staging_file(tmp_path, monkeypatc
     envelope["pad"] = "a" * (cap - overhead)
     service._persist(envelope)
     metadata = tmp_path / r.METADATA
-    current = metadata / SNAPSHOT
+    current = metadata / PREVIEW_SNAPSHOT
     original = current.read_bytes()
     assert len(original) == cap
 
@@ -680,11 +684,11 @@ def test_preview_checkpoint_reuses_one_bounded_staging_file(tmp_path, monkeypatc
                 service._persist(envelope)
             assert current.read_bytes() == original
             assert {p.name: p.stat().st_size for p in metadata.iterdir()} == {
-                SNAPSHOT: cap,
-                "current-job.tmp": cap,
+                PREVIEW_SNAPSHOT: cap,
+                "current-preview.tmp": cap,
             }
 
-    staged = metadata / "current-job.tmp"
+    staged = metadata / "current-preview.tmp"
     staged_bytes = staged.read_bytes()
     with pytest.raises(r.RetentionError, match="exceeds size limit"):
         service._persist({**envelope, "pad": envelope["pad"] + "!"})
@@ -779,7 +783,7 @@ async def test_ready_preview_restart_keeps_expiry_and_cancel_does_not_resurrect(
         initial = service.status(job)
     finally:
         await service.close()
-    checkpoint = (root / r.METADATA / SNAPSHOT).read_bytes()
+    checkpoint = (root / r.METADATA / PREVIEW_SNAPSHOT).read_bytes()
 
     reopened = await RetentionService.open(root)
     try:
@@ -787,14 +791,14 @@ async def test_ready_preview_restart_keeps_expiry_and_cancel_does_not_resurrect(
         assert reopened.task is None
         remaining = (initial["expires_ns"] - time.time_ns()) / 10**9
         assert 0 < reopened._ready_deadline - time.monotonic() <= remaining + 0.1
-        assert (root / r.METADATA / SNAPSHOT).read_bytes() == checkpoint
+        assert (root / r.METADATA / PREVIEW_SNAPSHOT).read_bytes() == checkpoint
         with pytest.raises(JobConflict, match="confirmation"):
             await reopened.start(job, "yes")
         assert (await reopened.cancel(job))["state"] == "cancelled"
         assert _assert_preview_only_checkpoint(root, before)["state"] == "cancelled"
     finally:
         await reopened.close()
-    cancelled = (root / r.METADATA / SNAPSHOT).read_bytes()
+    cancelled = (root / r.METADATA / PREVIEW_SNAPSHOT).read_bytes()
 
     final_service = await RetentionService.open(root)
     try:
@@ -804,10 +808,137 @@ async def test_ready_preview_restart_keeps_expiry_and_cancel_does_not_resurrect(
         assert final["expires_ns"] == initial["expires_ns"]
         with pytest.raises(JobConflict):
             await final_service.start(job, "prune")
-        assert (root / r.METADATA / SNAPSHOT).read_bytes() == cancelled
+        assert (root / r.METADATA / PREVIEW_SNAPSHOT).read_bytes() == cancelled
         _assert_preview_only_checkpoint(root, before)
     finally:
         await final_service.close()
+
+
+@pytest.mark.parametrize("release_writes", [False, True])
+async def test_preview_leaves_legacy_snapshot_unchanged(tmp_path, release_writes):
+    await _completed_root(tmp_path)
+    old = payload(tmp_path, "another")
+    meta = tmp_path / r.METADATA
+    legacy = meta / SNAPSHOT
+    previous = legacy.read_bytes()
+    previous_id = json.loads(previous)["id"]
+    service = await RetentionService.open(tmp_path)
+    try:
+        job = await ready(service)
+        status = service.status(job)
+        saved = json.loads((meta / PREVIEW_SNAPSHOT).read_bytes())
+        assert saved["confirmed_base_sha256"] == hashlib.sha256(previous).hexdigest()
+        assert "confirmed_base_sha256" not in status
+        assert legacy.read_bytes() == previous
+    finally:
+        await service.close()
+    if release_writes:
+        # Preserve the legacy schema/UUID but change its durable state.
+        _rewrite_snapshot(tmp_path, state="interrupted")
+    reopened = await RetentionService.open(tmp_path)
+    try:
+        if release_writes:
+            assert reopened.status(previous_id)["state"] == "interrupted"
+            with pytest.raises(JobNotFound):
+                reopened.status(job)
+        else:
+            assert reopened.status(job) == status
+            assert (await reopened.cancel(job))["state"] == "cancelled"
+            assert legacy.read_bytes() == previous
+        assert old.is_file()
+        assert reopened.task is None
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_prerelease_preview_migration(preview_tree, conflict):
+    root, before = preview_tree
+    service = await RetentionService.open(root)
+    try:
+        job = await ready(service)
+        status = service.status(job)
+    finally:
+        await service.close()
+    sidecar = root / r.METADATA / PREVIEW_SNAPSHOT
+    legacy = sidecar.with_name(SNAPSHOT)
+    saved = json.loads(sidecar.read_bytes())
+    del saved["confirmed_base_sha256"]
+    legacy.write_text(json.dumps(saved))
+    legacy.chmod(0o600)
+    original = legacy.read_bytes()
+    if conflict:
+        with pytest.raises(r.RetentionError, match="Conflicting retention checkpoints"):
+            await RetentionService.open(root)
+        assert legacy.read_bytes() == original and sidecar.is_file()
+    else:
+        sidecar.unlink()
+        reopened = await RetentionService.open(root)
+        try:
+            assert reopened.status(job) == status
+            assert reopened.task is None
+            assert not legacy.exists()
+            assert sidecar.read_bytes() == original
+            _assert_preview_only_checkpoint(root, before)
+        finally:
+            await reopened.close()
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["before-replace", "after-replace"])
+async def test_failed_confirmation_never_deletes_or_publishes_consent(tmp_path, monkeypatch, replaced):
+    old = payload(tmp_path)
+    service = await RetentionService.open(tmp_path)
+    app = FastAPI()
+    app.state.retention_service = service
+    app.include_router(router)
+    app.dependency_overrides[require_admin] = lambda: None
+    legacy = tmp_path / r.METADATA / SNAPSHOT
+    preview = legacy.with_name(PREVIEW_SNAPSHOT)
+    try:
+        job = await ready(service)
+        original = preview.read_bytes()
+        replace = os.replace
+        sync = os.fsync
+
+        def uncertain_replace(src, dst, **kwargs):
+            if dst == SNAPSHOT:
+                raise OSError("injected before confirm replacement")
+            replace(src, dst, **kwargs)
+
+        def uncertain_sync(fd):
+            if legacy.exists():
+                raise OSError("injected after confirm replacement")
+            sync(fd)
+
+        with monkeypatch.context() as patch:
+            if replaced:
+                patch.setattr(os, "fsync", uncertain_sync)
+            else:
+                patch.setattr(os, "replace", uncertain_replace)
+            url = f"/admin/blobs/prune/{job}"
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.post(f"{url}/start", json={"confirmation": "prune"})
+                assert response.status_code == 503
+                assert (await client.get(url)).status_code == 503
+            with pytest.raises(JobUnavailable):
+                await service.preview("30d")
+        assert legacy.exists() == replaced
+        assert legacy.with_suffix(".tmp").exists() != replaced
+        assert preview.read_bytes() == original
+        assert old.is_file() and not legacy.with_name(r.DATABASE).exists()
+    finally:
+        await service.close()
+    reopened = await RetentionService.open(tmp_path)
+    try:
+        status = reopened.status(job)
+        assert status["state"] == ("interrupted" if replaced else "ready")
+        assert status["confirmed"] is replaced
+        assert reopened.task is None
+        assert old.is_file() and not legacy.with_name(r.DATABASE).exists()
+    finally:
+        await reopened.close()
 
 
 @pytest.mark.parametrize("replaced", [False, True], ids=["before-replace", "after-replace"])
@@ -910,7 +1041,7 @@ async def test_server_starts_and_answers_while_preview_checkpoint_read_is_blocke
     root, before = preview_tree
     admitted = await asyncio.to_thread(_crash_preview_after_window, root)
     if corrupt:
-        (root / r.METADATA / SNAPSHOT).write_text("{")
+        (root / r.METADATA / PREVIEW_SNAPSHOT).write_text("{")
     app = FastAPI()
     app.state.settings = SimpleNamespace(
         blob_path=str(root), stateful_root=lambda: tmp_path / "state"
@@ -1713,11 +1844,11 @@ async def main():
     job = await service.preview("30d")
     await service.task
     if {boundary!r} == "checkpoint":
-        save = service._save
-        def crash():
-            save()
+        save = service._save_confirmed
+        def crash(*args):
+            save(*args)
             os._exit(73)
-        service._save = crash
+        service._save_confirmed = crash
     elif {boundary!r} == "journal":
         journal = r.Ledger.journal
         def crash(self, items):
@@ -1745,6 +1876,8 @@ asyncio.run(main())
     snapshot = tmp_path / r.METADATA / SNAPSHOT
     saved = json.loads(snapshot.read_text())
     assert saved["confirmed"] and saved["state"] == "running"
+    shadow = json.loads(snapshot.with_name(PREVIEW_SNAPSHOT).read_text())
+    assert shadow["id"] == saved["id"] and shadow["state"] == "ready"
     remaining = list((tmp_path / "session/blobs").glob("*.json"))
     assert len(remaining) == (34 if boundary == "unlink" else 35)
 
@@ -1794,8 +1927,10 @@ with r.RootLock({str(tmp_path)!r}, exclusive=True) as lock, r.Ledger(lock.root, 
 
     def unchanged_ledger():
         state = _metadata_state(tmp_path)
-        assert set(state) == set(before) | {SNAPSHOT}
-        assert {name: value for name, value in state.items() if name != SNAPSHOT} == before
+        assert set(state) == set(before) | {PREVIEW_SNAPSHOT}
+        assert {
+            name: value for name, value in state.items() if name != PREVIEW_SNAPSHOT
+        } == before
 
     service = await RetentionService.open(tmp_path)
     try:
