@@ -73,7 +73,17 @@ async def run():
         ) as client:
             status = await client.get("/status")
             assert status.status_code == 200, status.text
-            assert status.json()["identity_ready"], status.text
+            if operation == "baseline":
+                return
+
+            # /status can respond before identity initialization finishes.
+            # Only the authenticated preview and rollback checks need readiness.
+            async with asyncio.timeout(10):
+                while not status.json()["identity_ready"]:
+                    assert status.json()["identity_reason"] == "initializing", status.text
+                    await asyncio.sleep(0.02)
+                    status = await client.get("/status")
+                    assert status.status_code == 200, status.text
             headers = {"Authorization": f"Bearer {admin}"}
             if operation == "preview":
                 async with asyncio.timeout(10):
