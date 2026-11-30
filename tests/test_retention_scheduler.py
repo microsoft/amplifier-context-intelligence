@@ -906,11 +906,11 @@ def test_real_http_dry_run_next_cycle_apply_non_tty_and_expiry(
     assert dry_receipt["outcome"] == "dry_run" and dry_receipt["counts"]["files"] == 1
     assert dry_receipt["cleanup_state"] == "cancelled" and old.exists()
     from context_intelligence_server.blob_retention import DATABASE, METADATA
-    from context_intelligence_server.retention_service import SNAPSHOT
+    from context_intelligence_server.retention_service import PREVIEW_SNAPSHOT
 
     directory = old.parents[2] / METADATA
-    assert {path.name for path in directory.iterdir()} == {SNAPSHOT}
-    saved = json.loads((directory / SNAPSHOT).read_text())
+    assert {path.name for path in directory.iterdir()} == {PREVIEW_SNAPSHOT}
+    saved = json.loads((directory / PREVIEW_SNAPSHOT).read_text())
     assert saved["id"] == dry_receipt["job_id"]
     assert saved["state"] == "cancelled" and saved["confirmed"] is False
     applied = subprocess.run(
