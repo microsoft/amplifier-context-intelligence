@@ -20,7 +20,18 @@ the reader open across lifespan entry and a real `/status` request through
 ASGI. It checks valid interrupted and corrupt snapshots, verifies the prune
 API stays closed while recovery is pending, and checks that a corrupt snapshot
 doesn't take down `/status`. The graceful shutdown regression checks that no
-extra checkpoint is written.
+extra checkpoint is written. The blocked-reader test also writes and reads a
+new blob before releasing the reader. A denial confined to an optional
+checkpoint must not stop ordinary writes when expiry can still be checked.
+
+If access to the **expiry ledger itself** is denied, HTTP startup and durable
+event admission do not wait for it (the single-writer lock, identity store and
+queue must still work). An affected event stays queued; its blob cannot be
+published until the server can rule out a tombstone. The restart subprocess
+in `tests/integration/test_retention_rollback.py` exercises authenticated
+ingestion in that state. `tests/integration/test_blob_pipeline.py` verifies
+the original event drains to a readable blob after access returns, without
+another POST. This is not a promise of unlimited queue capacity.
 
 ## RET-1 — Preview recovery is bounded and cannot authorize deletion
 

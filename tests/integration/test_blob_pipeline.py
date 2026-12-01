@@ -507,15 +507,23 @@ def _digest_of(key: str) -> str:
     return hashlib.sha256(b"ci-blob-event-key:v1\x00" + key.encode("utf-8")).hexdigest()
 
 
+@pytest.mark.parametrize("fault", ["unsafe-mode", "access-denied"])
 async def test_unsafe_existing_expiry_directory_holds_then_drains_original_event(
-    integration_env, tmp_path, monkeypatch
+    integration_env, tmp_path, monkeypatch, fault
 ):
+    import os
+
     from context_intelligence_server import main, registry as registry_module
     from context_intelligence_server.blob_retention import METADATA
 
     metadata = tmp_path / "blobs" / METADATA
     metadata.mkdir()
-    metadata.chmod(0o755)
+    metadata.chmod(0 if fault == "access-denied" else 0o755)
+    if fault == "access-denied":
+        if os.access(metadata, os.R_OK):
+            pytest.skip("fixture requires an unprivileged filesystem reader")
+        with pytest.raises(PermissionError):
+            list(metadata.iterdir())
     original = metadata.stat().st_ino
     session = "storage-recovery-fixture"
     data = {"fixture": True}
@@ -541,6 +549,7 @@ async def test_unsafe_existing_expiry_directory_holds_then_drains_original_event
         metadata.chmod(0o700)
         run = await task
     finally:
+        metadata.chmod(0o700)
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
