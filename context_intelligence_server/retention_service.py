@@ -697,6 +697,8 @@ class RetentionService:
             await self._work(admit, exclusive=True)
         except r.UnsafeMetadataDirectory as exc:
             raise JobUnavailable(str(exc)) from exc
+        except PermissionError as exc:
+            raise JobUnavailable("Access denied to retention metadata") from exc
         self.job, self.report, self._cursor = job, report, cursor
         self._progress = progress
         self._scan_deadline = self._deadline(job["preview_deadline_ns"])

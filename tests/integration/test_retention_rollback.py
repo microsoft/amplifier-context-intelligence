@@ -33,11 +33,11 @@ sys.path.insert(0, source)
 sys.dont_write_bytecode = True
 
 def deny_connect(event, args):
-    if event == "socket.connect":
+    if event in ("socket.connect", "socket.getaddrinfo"):
         raise AssertionError("Rollback fixture must not connect to an external service")
 
 sys.addaudithook(deny_connect)
-from context_intelligence_server import main
+from context_intelligence_server import main, registry as registry_module
 assert Path(main.__file__).resolve().is_relative_to(Path(source))
 
 class Driver:
@@ -56,6 +56,9 @@ class Driver:
     async def consume(self):
         pass
 
+    async def execute_write(self, operation, *args, **kwargs):
+        return await operation(self, *args, **kwargs)
+
     async def close(self):
         pass
 
@@ -64,6 +67,8 @@ class Driver:
 
 main.build_neo4j_driver = lambda *args, **kwargs: Driver()
 main.build_bounded_neo4j_driver = lambda *args, **kwargs: Driver()
+# Per-session drainers use the registry's own lazily constructed driver.
+registry_module.build_bounded_neo4j_driver = lambda *args, **kwargs: Driver()
 
 async def run():
     app = main.create_asgi_app()
@@ -92,6 +97,19 @@ async def run():
                 response = await client.get(prune, headers=headers)
                 assert response.status_code == 503, response.text
                 assert "could not be recovered" in response.text
+                # Use the authenticated serving app after restart. A disabled
+                # prune endpoint must not disable durable event admission.
+                data_key = main.get_settings().api_key  # fixture's data principal, not admin
+                event = await client.post("/events", headers={"Authorization": f"Bearer {data_key}"}, json={
+                    "event": "tool:post", "workspace": "fixture",
+                    "data": {"session_id": "restart-ingest-fixture",
+                             "timestamp": "2024-06-01T09:00:05+00:00",
+                             "result": {"fixture": True}},
+                })
+                assert event.status_code == 202, event.text
+                assert event.json()["status"] == "queued"
+                session_id = event.json()["session_id"]
+                assert await main.registry.queue_manager.pending_count(session_id) == 1
             elif operation == "preview":
                 async with asyncio.timeout(10):
                     # Recovery may briefly gate maintenance, but not /status.
@@ -127,8 +145,8 @@ if job_id is not None:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Online retention uses Linux cursors")
 @pytest.mark.timeout(90)
-@pytest.mark.parametrize("invalid_directory", [False, True], ids=["ready-preview", "unsafe-existing"])
-def test_release_reaches_status_after_unconfirmed_preview(tmp_path, invalid_directory):
+@pytest.mark.parametrize("state", ["ready-preview", "unsafe-existing", "access-denied"])
+def test_release_reaches_status_after_unconfirmed_preview(tmp_path, state):
     # A separate process ensures the release cannot import candidate modules.
     archived = subprocess.check_output(
         ["git", "archive", PREVIOUS_RELEASE, "context_intelligence_server"],
@@ -178,20 +196,29 @@ def test_release_reaches_status_after_unconfirmed_preview(tmp_path, invalid_dire
         )
         if startup_failure:
             assert child.returncode != 0
-            assert "RetentionError: Unsafe or replaced private expiry metadata directory" in child.stderr
+            assert startup_failure in child.stderr
         else:
             assert child.returncode == 0, child.stdout + child.stderr
         return child.stdout
 
     metadata = root / ".ci-blob-retention"
-    if invalid_directory:
+    if state != "ready-preview":
         metadata.mkdir()
-        metadata.chmod(0o755)  # synthetic mount projection on disposable storage
+        mode = 0 if state == "access-denied" else 0o755
+        metadata.chmod(mode)
         identity = metadata.stat().st_ino
-        run(release, "baseline", startup_failure=True)
-        run(REPO, "unavailable")
-        assert metadata.stat().st_ino == identity
-        assert metadata.stat().st_mode & 0o777 == 0o755
+        try:
+            failure = "RetentionError: Unsafe or replaced private expiry metadata directory"
+            if state == "access-denied":
+                if os.access(metadata, os.R_OK):
+                    pytest.skip("fixture requires an unprivileged filesystem reader")
+                failure = "PermissionError: [Errno 13]"
+            run(release, "baseline", startup_failure=failure)
+            run(REPO, "unavailable")
+            assert metadata.stat().st_ino == identity
+            assert metadata.stat().st_mode & 0o777 == mode
+        finally:
+            metadata.chmod(0o700)
         assert not list(metadata.iterdir())
         return
 

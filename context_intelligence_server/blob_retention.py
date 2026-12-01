@@ -597,8 +597,13 @@ class Ledger:
 
 
 def expired(root: Root, uri: str) -> bool:
-    with Ledger(root) as ledger:
-        return ledger.contains(uri)
+    try:
+        with Ledger(root) as ledger:
+            return ledger.contains(uri)
+    except PermissionError as exc:
+        # The expiry lookup, not the payload operation, was denied. Never
+        # interpret EACCES as an absent tombstone or acknowledge a lost field.
+        raise UnsafeMetadataDirectory("Access denied to expiry metadata") from exc
 
 
 def _matches(root: Root, item: Candidate) -> bool:

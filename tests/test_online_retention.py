@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -451,7 +452,7 @@ def test_scan_cookie_survives_consumed_entry_deletion_and_directory_replacement(
     assert report.changed == previous + 1
 
 
-@pytest.mark.parametrize("fault", ["mode", "owner", "identity"])
+@pytest.mark.parametrize("fault", ["mode", "owner", "identity", "mkdir-denied"])
 async def test_refused_first_preview_does_not_poison_ingestion(tmp_path, monkeypatch, fault):
     from context_intelligence_server.blob_processor import process_event_data
 
@@ -462,6 +463,9 @@ async def test_refused_first_preview_does_not_poison_ingestion(tmp_path, monkeyp
     mkdir = os.mkdir
 
     def projected_mkdir(name, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None and mode == 0o700 and fault == "mkdir-denied":
+            observed.append(name)
+            raise PermissionError(errno.EACCES, "fixture metadata creation denied", name)
         mkdir(name, mode, dir_fd=dir_fd)
         if dir_fd is not None and mode == 0o700:
             observed.append(name)
@@ -490,7 +494,9 @@ async def test_refused_first_preview_does_not_poison_ingestion(tmp_path, monkeyp
             ) as client:
                 response = await client.post("/admin/blobs/prune", json={"older_than": "60d"})
             assert response.status_code == 503
-            assert "private expiry metadata directory" in response.text
+            reason = ("Access denied to retention metadata" if fault == "mkdir-denied"
+                      else "private expiry metadata directory")
+            assert reason in response.text
             assert observed and service.job is None and service.task is None
             assert not (tmp_path / r.METADATA).exists()
             event = {"raw": {"fixture": True}}
@@ -1163,19 +1169,36 @@ async def test_server_starts_and_answers_while_preview_checkpoint_read_is_blocke
     app.include_router(router)
     app.dependency_overrides[require_admin] = lambda: None
     entered, release = threading.Event(), threading.Event()
-    load = RetentionService._load
+    coord = await asyncio.to_thread(coordinator_for, root)
+    metadata_identity = r._identity((root / r.METADATA).stat())
+    open_file = os.open
+    store = AsyncDiskBlobStore(root)
 
-    def blocked_load(self):
-        entered.set()
-        assert release.wait(10), "test did not release checkpoint reader"
-        load(self)
+    def blocked_open(name, flags, mode=0o777, *, dir_fd=None):
+        fd = open_file(name, flags, mode, dir_fd=dir_fd)
+        if (
+            name == PREVIEW_SNAPSHOT
+            and dir_fd is not None
+            and r._identity(os.fstat(dir_fd)) == metadata_identity
+        ):
+            try:
+                # Pause at the real checkpoint open, INSIDE _load's lease,
+                # with the descriptor open but no checkpoint bytes read yet.
+                with coord.condition:
+                    assert coord.readers == 1 and not coord.writer
+                entered.set()
+                assert release.wait(10), "test did not release checkpoint reader"
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
 
     @asynccontextmanager
     async def local_core_lifespan(_app):
         # Run the real outer server lifespan without starting external services.
         yield
 
-    monkeypatch.setattr(RetentionService, "_load", blocked_load)
+    monkeypatch.setattr(os, "open", blocked_open)
     monkeypatch.setattr(main, "_server_lifespan", local_core_lifespan)
     lifespan = main.lifespan(app)
     startup = asyncio.create_task(lifespan.__aenter__())
@@ -1197,9 +1220,19 @@ async def test_server_starts_and_answers_while_preview_checkpoint_read_is_blocke
                 start = await client.post(f"{url}/start", json={"confirmation": "prune"})
                 assert start.status_code == 503
                 assert (await client.post(f"{url}/cancel")).status_code == 503
+                uri = await store.write(
+                    "live", "during-checkpoint-read", {"fixture": True}
+                )
+                assert uri == "ci-blob://live/during-checkpoint-read"
+                assert await store.read(uri) == {"fixture": True}
+            service = app.state.retention_service
+            assert service._coordinator is coord
+            assert service._recovery_task is not None
+            assert not service._recovery_task.done()
+            with coord.condition:
+                assert coord.readers == 1 and not coord.writer
             assert not release.is_set()
             release.set()
-            service = app.state.retention_service
             await service._recovery_task
             if corrupt:
                 assert (await client.get(url)).status_code == 503
@@ -1211,11 +1244,72 @@ async def test_server_starts_and_answers_while_preview_checkpoint_read_is_blocke
                 assert _preview_identity(response.json()) == _preview_identity(admitted)
                 assert response.json()["state"] == "ready"
             assert (await client.get("/status")).status_code == 200
+        # Only the proof's separate session is removed; keep the original
+        # payload/directory/lock fingerprint assertion unchanged.
+        assert await store.delete_session("live") == 1
         assert _preview_data_state(root) == before
     finally:
         release.set()
         await startup
         await lifespan.__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize("checkpoint", [SNAPSHOT, PREVIEW_SNAPSHOT])
+async def test_checkpoint_only_eacces_does_not_block_blob_writes(
+    tmp_path, monkeypatch, checkpoint
+):
+    root = tmp_path / "root"
+    await _completed_root(root)
+    before = _metadata_state(root)
+    metadata_identity = r._identity((root / r.METADATA).stat())
+    service = await RetentionService.open(root, defer_load=True)
+    store = AsyncDiskBlobStore(root)
+    open_file = os.open
+    denied = []
+
+    def checkpoint_denied(name, flags, mode=0o777, *, dir_fd=None):
+        if (
+            name == checkpoint
+            and dir_fd is not None
+            and r._identity(os.fstat(dir_fd)) == metadata_identity
+        ):
+            denied.append(name)
+            raise PermissionError(errno.EACCES, "fixture checkpoint denied", name)
+        return open_file(name, flags, mode, dir_fd=dir_fd)
+
+    try:
+        with monkeypatch.context() as patch:
+            # Deny checkpoint opens only, not metadata traversal/stat or SQLite.
+            patch.setattr(os, "open", checkpoint_denied)
+            service.start_recovery()
+            assert service._recovery_task is not None
+            await asyncio.wait_for(service._recovery_task, 5)
+            assert denied == [checkpoint]
+            assert not service._loaded and service.task is None
+            with pytest.raises(JobUnavailable, match="could not be recovered"):
+                service.status()
+            with pytest.raises(JobUnavailable):
+                await service.preview("30d")
+
+            async with asyncio.timeout(5):
+                uri = await store.write(
+                    "live", "after-checkpoint-denial", {"fixture": True}
+                )
+                assert uri == "ci-blob://live/after-checkpoint-denial"
+                assert await store.read(uri) == {"fixture": True}
+                # The authoritative ledger remains readable and still prevents
+                # replay from rehydrating an expired payload.
+                expired = "ci-blob://session/old"
+                with r.Root(root) as opened, r.Ledger(opened) as ledger:
+                    assert ledger.db is not None and ledger.contains(expired)
+                assert await store.write("session", "old", {"replayed": True}) == expired
+                with pytest.raises(r.BlobExpiredError):
+                    await store.read(expired)
+                assert not store.blob_path("session", "old").exists()
+            assert denied == [checkpoint]
+            assert _metadata_state(root) == before
+    finally:
+        await service.close()
 
 
 @pytest.mark.parametrize("boundary", ["expired", "shutdown"])
