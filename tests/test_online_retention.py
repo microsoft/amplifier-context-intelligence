@@ -1041,6 +1041,9 @@ async def test_failed_confirmation_never_deletes_or_publishes_consent(tmp_path, 
                 response = await client.post(f"{url}/start", json={"confirmation": "prune"})
                 assert response.status_code == 503
                 assert (await client.get(url)).status_code == 503
+                assert (
+                    await client.post("/admin/blobs/prune/recover")
+                ).status_code == 409
             with pytest.raises(JobUnavailable):
                 await service.preview("30d")
         assert legacy.exists() == replaced
@@ -1308,6 +1311,375 @@ async def test_checkpoint_only_eacces_does_not_block_blob_writes(
                 assert not store.blob_path("session", "old").exists()
             assert denied == [checkpoint]
             assert _metadata_state(root) == before
+    finally:
+        await service.close()
+
+
+def _checkpoint_recovery_app(
+    service: RetentionService,
+) -> tuple[FastAPI, BearerTokenMiddleware]:
+    """Exercise the normal static admin gate, not a dependency override."""
+    app = FastAPI()
+    app.include_router(router)
+    app.state.auth_mode = "static"
+    app.state.admin_api_key_configured = True
+    app.state.retention_service = service
+    wrapped = BearerTokenMiddleware(
+        app,
+        keystore={hashlib.sha256(b"fixture-data").hexdigest(): "test"},
+        admin_api_key_digest=hashlib.sha256(b"fixture-admin").hexdigest(),
+    )
+    return app, wrapped
+
+
+async def _seed_recovery_checkpoint(root: Path, phase: str) -> dict:
+    """Persist a real checkpoint without ever invoking confirmed deletion."""
+    service = await RetentionService.open(root)
+    try:
+        if phase == "previewing":
+            # preview() commits admission before scheduling its first scan.
+            # Immediate close hands that checkpoint off without a scan window.
+            saved = await service.preview("30d")
+        else:
+            job = await ready(service)
+            if phase == "confirmed":
+                assert service.job is not None
+                service.job.update(confirmed=True, state="running")
+                await service._work(service._save, exclusive=True)
+            saved = service.status(job)
+    finally:
+        await service.close()
+    name = SNAPSHOT if phase == "confirmed" else PREVIEW_SNAPSHOT
+    assert json.loads((root / r.METADATA / name).read_bytes())["state"] == (
+        "running" if phase == "confirmed" else phase
+    )
+    return saved
+
+
+@pytest.mark.parametrize("checkpoint", [SNAPSHOT, PREVIEW_SNAPSHOT])
+@pytest.mark.parametrize("phase", ["previewing", "ready", "confirmed"])
+async def test_admin_checkpoint_recover_retries_only_read_and_keeps_job(
+    preview_tree, monkeypatch, caplog, checkpoint, phase
+):
+    root, before = preview_tree
+    saved = await _seed_recovery_checkpoint(root, phase)
+    metadata_before = _metadata_state(root)
+    service = await RetentionService.open(root, defer_load=True)
+    app, wrapped = _checkpoint_recovery_app(service)
+    entered, release, repaired = (
+        threading.Event(), threading.Event(), threading.Event()
+    )
+    metadata_identity = r._identity((root / r.METADATA).stat())
+    open_file = os.open
+    reads = []
+    forbidden_calls = []
+
+    def denied_then_held(name, flags, mode=0o777, *, dir_fd=None):
+        selected = (
+            name == checkpoint
+            and dir_fd is not None
+            and r._identity(os.fstat(dir_fd)) == metadata_identity
+        )
+        if selected:
+            reads.append(name)
+            if not repaired.is_set():
+                # Neither this arbitrary message nor filename belongs in logs.
+                raise PermissionError(
+                    errno.EACCES, "fixture-private-error-" + "x" * 4096,
+                    "/fixture-private-path/checkpoint",
+                )
+            entered.set()
+            assert release.wait(10), "test did not release recovery reader"
+        return open_file(name, flags, mode, dir_fd=dir_fd)
+
+    def forbidden(*args, **kwargs):
+        forbidden_calls.append(True)
+        raise AssertionError("Checkpoint recovery must not authorize deletion or a UUID")
+
+    try:
+        monkeypatch.setattr(os, "open", denied_then_held)
+        service.start_recovery()
+        failed_task = service._recovery_task
+        assert failed_task is not None
+        await asyncio.wait_for(failed_task, 5)
+        assert reads == [checkpoint] and not service._loaded
+        messages = [
+            record.getMessage() for record in caplog.records
+            if record.name == retention_service.__name__
+        ]
+        assert len(messages) == 1
+        diagnostic = messages[0]
+        assert f"operation=read_checkpoint component={checkpoint}" in diagnostic
+        assert f"reason=filesystem errno={errno.EACCES}" in diagnostic
+        assert len(diagnostic) < 256
+        assert "fixture-private" not in caplog.text
+        assert all(record.exc_info is None for record in caplog.records)
+
+        monkeypatch.setattr(r, "apply_batch", forbidden)
+        monkeypatch.setattr(r, "recovery_page", forbidden)
+        monkeypatch.setattr(retention_service.uuid, "uuid4", forbidden)
+        repaired.set()
+        base = "/admin/blobs/prune"
+        url = f"{base}/{saved['id']}"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=wrapped), base_url="http://test"
+        ) as client:
+            for token, expected in [(None, 401), ("wrong", 401), ("fixture-data", 403)]:
+                headers = {"Authorization": f"Bearer {token}"} if token else {}
+                response = await client.post(f"{base}/recover", headers=headers)
+                assert response.status_code == expected
+            client.headers["Authorization"] = "Bearer fixture-admin"
+            app.state.admin_api_key_configured = False
+            assert (await client.post(f"{base}/recover")).status_code == 503
+            app.state.admin_api_key_configured = True
+            # Repair alone and read-only inspection never start another reader.
+            assert (await client.get(base)).status_code == 503
+            assert (await client.get(url)).status_code == 503
+            assert service._recovery_task is failed_task and reads == [checkpoint]
+            assert _metadata_state(root) == metadata_before
+
+            response = await client.post(f"{base}/recover")  # deliberately no body
+            assert response.status_code == 202, response.text
+            assert response.json() == {"status": "recovering"}
+            retry_task = service._recovery_task
+            assert retry_task is not None and retry_task is not failed_task
+            await until(entered.is_set)
+            for response in await asyncio.gather(
+                *(client.post(f"{base}/recover") for _ in range(4))
+            ):
+                assert response.status_code == 202
+                assert response.json() == {"status": "recovering"}
+            assert service._recovery_task is retry_task and not retry_task.done()
+            assert reads == [checkpoint, checkpoint]
+            coord = service._coordinator
+            assert coord is not None
+            with coord.condition:
+                assert coord.readers == 1 and not coord.writer and not coord.queue
+            assert (await client.get(base)).status_code == 503
+            assert (await client.get(url)).status_code == 503
+            assert (await client.post(
+                base, json={"older_than": "30d"}
+            )).status_code == 503
+            assert (await client.post(
+                f"{url}/start", json={"confirmation": "prune"}
+            )).status_code == 503
+            assert reads == [checkpoint, checkpoint] and service.task is None
+            assert _metadata_state(root) == metadata_before
+            release.set()
+            await asyncio.wait_for(retry_task, 5)
+            if phase == "previewing":
+                await finish(service)
+            response = await client.get(url)
+            assert response.status_code == 200, response.text
+            recovered = response.json()
+            assert recovered["id"] == saved["id"]
+            assert recovered["cutoff_ns"] == saved["cutoff_ns"]
+            assert recovered["report"]["deleted"] == 0
+            if phase == "confirmed":
+                assert recovered["state"] == "interrupted"
+                assert recovered["confirmed"] is True and service.task is None
+                assert (await client.post(
+                    f"{url}/start", json={"confirmation": "prune"}
+                )).status_code == 409
+            else:
+                assert _preview_identity(recovered) == _preview_identity(saved)
+                assert recovered["state"] == "ready" and not recovered["confirmed"]
+                if phase == "ready":
+                    assert recovered == saved
+                    assert recovered["expires_ns"] == saved["expires_ns"]
+                    assert service.task is None
+                    assert _metadata_state(root) == metadata_before
+                _assert_preview_only_checkpoint(root, before)
+            assert (await client.get(base)).json() == recovered
+            assert (await client.post(f"{base}/recover")).status_code == 409
+            assert service._recovery_task is retry_task
+        assert not forbidden_calls
+        assert _preview_data_state(root) == before
+    finally:
+        release.set()
+        await service.close()
+
+
+async def test_admin_checkpoint_recover_already_pending_startup_has_one_reader(
+    preview_tree, monkeypatch
+):
+    root, before = preview_tree
+    saved = await _seed_recovery_checkpoint(root, "ready")
+    service = await RetentionService.open(root, defer_load=True)
+    _, wrapped = _checkpoint_recovery_app(service)
+    entered, release = threading.Event(), threading.Event()
+    open_file = os.open
+    reads = []
+
+    def held(name, flags, mode=0o777, *, dir_fd=None):
+        fd = open_file(name, flags, mode, dir_fd=dir_fd)
+        if name == PREVIEW_SNAPSHOT and dir_fd is not None:
+            try:
+                reads.append(name)
+                entered.set()
+                assert release.wait(10), "test did not release startup reader"
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
+
+    try:
+        monkeypatch.setattr(os, "open", held)
+        service.start_recovery()
+        recovery_task = service._recovery_task
+        assert recovery_task is not None
+        await until(entered.is_set)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=wrapped),
+            base_url="http://test",
+            headers={"Authorization": "Bearer fixture-admin"},
+        ) as client:
+            for response in await asyncio.gather(
+                *(client.post("/admin/blobs/prune/recover") for _ in range(4))
+            ):
+                assert response.status_code == 202
+                assert response.json() == {"status": "recovering"}
+            assert service._recovery_task is recovery_task and not recovery_task.done()
+            assert reads == [PREVIEW_SNAPSHOT]
+            coord = service._coordinator
+            assert coord is not None
+            with coord.condition:
+                assert coord.readers == 1 and not coord.writer and not coord.queue
+            assert (await client.get("/admin/blobs/prune")).status_code == 503
+            release.set()
+            await asyncio.wait_for(recovery_task, 5)
+            assert (await client.get("/admin/blobs/prune")).json() == saved
+        assert service.task is None
+        _assert_preview_only_checkpoint(root, before)
+    finally:
+        release.set()
+        await service.close()
+
+
+async def test_checkpoint_retry_refuses_replaced_ownership_lock(tmp_path, caplog):
+    metadata = tmp_path / r.METADATA
+    metadata.mkdir(mode=0o700)
+    metadata.chmod(0o750)
+    service = await RetentionService.open(tmp_path, defer_load=True)
+    try:
+        service.start_recovery()
+        await asyncio.wait_for(service._recovery_task, 5)
+        assert "reason=permissions forbidden_bits=0077 path_mode=0750 fd_mode=0750" in caplog.text
+
+        # Disposable fixture only: restoring access does not establish that
+        # the live service owns a different lock now present under the name.
+        metadata.chmod(0o700)
+        replacement = tmp_path / "fixture-lock"
+        replacement.touch(mode=0o600)
+        replacement.replace(tmp_path / r.LOCK)
+        assert service.retry_checkpoint_read() == {"status": "recovering"}
+        await asyncio.wait_for(service._recovery_task, 5)
+        assert f"operation=verify_root component={r.LOCK}" in caplog.text
+        with pytest.raises(JobUnavailable):
+            service.require_loaded()
+        with pytest.raises(JobConflict):
+            service.retry_checkpoint_read()
+        assert not list(metadata.iterdir()) and service.job is None and service.task is None
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("with_job", [False, True])
+async def test_admin_checkpoint_recover_healthy_is_conflict_without_work(
+    tmp_path, monkeypatch, with_job
+):
+    payload(tmp_path)
+    service = await RetentionService.open(tmp_path)
+    try:
+        if with_job:
+            await ready(service)
+        saved = service.status() if with_job else None
+        before = _metadata_state(tmp_path)
+        _, wrapped = _checkpoint_recovery_app(service)
+        calls = []
+
+        def forbidden(*args, **kwargs):
+            calls.append(True)
+            raise AssertionError("A healthy service has no failed checkpoint read")
+
+        monkeypatch.setattr(service, "_load_snapshot", forbidden)
+        monkeypatch.setattr(r, "scan_window", forbidden)
+        monkeypatch.setattr(r, "apply_batch", forbidden)
+        monkeypatch.setattr(retention_service.uuid, "uuid4", forbidden)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=wrapped), base_url="http://test",
+            headers={"Authorization": "Bearer fixture-admin"},
+        ) as client:
+            assert (await client.post("/admin/blobs/prune/recover")).status_code == 409
+            status = await client.get("/admin/blobs/prune")
+            assert status.status_code == (200 if with_job else 404)
+            if with_job:
+                assert status.json() == saved
+        assert service._recovery_task is None and not calls
+        assert _metadata_state(tmp_path) == before
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("failure", ["corrupt", "decode-oserror", "rewrite-oserror"])
+async def test_admin_checkpoint_recover_nonread_failure_is_not_retried(
+    preview_tree, monkeypatch, failure
+):
+    root, before = preview_tree
+    phase = "confirmed" if failure == "rewrite-oserror" else "ready"
+    saved = await _seed_recovery_checkpoint(root, phase)
+    checkpoint = root / r.METADATA / PREVIEW_SNAPSHOT
+    original = checkpoint.read_bytes()
+    if failure == "corrupt":
+        checkpoint.write_bytes(b"{")
+    service = await RetentionService.open(root, defer_load=True)
+    _, wrapped = _checkpoint_recovery_app(service)
+    reads, work = [], []
+    read_snapshot = service._read_snapshot
+
+    def counted_read(*args):
+        reads.append(args[1])
+        return read_snapshot(*args)
+
+    def denied(*args, **kwargs):
+        work.append(failure)
+        raise PermissionError(errno.EACCES, "fixture decode or rewrite denied")
+
+    try:
+        monkeypatch.setattr(service, "_read_snapshot", counted_read)
+        with monkeypatch.context() as patch:
+            if failure == "decode-oserror":
+                patch.setattr(service, "_decode_snapshot", denied)
+            elif failure == "rewrite-oserror":
+                patch.setattr(service, "_save", denied)
+            service.start_recovery()
+            recovery_task = service._recovery_task
+            assert recovery_task is not None
+            await asyncio.wait_for(recovery_task, 5)
+        assert not service._loaded and service.task is None
+        assert reads == [SNAPSHOT, PREVIEW_SNAPSHOT]
+        assert work == ([] if failure == "corrupt" else [failure])
+        if failure == "corrupt":
+            checkpoint.write_bytes(original)  # repairing data does not authorize retry
+        metadata_before = _metadata_state(root)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=wrapped), base_url="http://test",
+            headers={"Authorization": "Bearer fixture-admin"},
+        ) as client:
+            base = "/admin/blobs/prune"
+            assert (await client.post(f"{base}/recover")).status_code == 409
+            assert (await client.get(base)).status_code == 503
+            assert (await client.get(f"{base}/{saved['id']}")).status_code == 503
+            assert (await client.post(
+                base, json={"older_than": "30d"}
+            )).status_code == 503
+            assert (await client.post(
+                f"{base}/{saved['id']}/start", json={"confirmation": "prune"}
+            )).status_code == 503
+        assert service._recovery_task is recovery_task and service.task is None
+        assert reads == [SNAPSHOT, PREVIEW_SNAPSHOT]
+        assert _metadata_state(root) == metadata_before
+        assert _preview_data_state(root) == before
     finally:
         await service.close()
 

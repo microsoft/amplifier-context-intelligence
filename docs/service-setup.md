@@ -70,8 +70,11 @@ apply describe the rescan and actual deletion; they need not equal the preview.
 
 **Monitoring after replacement.** Keep querying the same UUID. Retention
 restores in the background; it does not gate HTTP startup. The prune endpoints
-return `503` while restoring or if the checkpoint cannot be recovered. A `503`
-is not a missing job; don't start a replacement on that basis. The server saves
+for status, preview and apply return `503` while restoring or if the checkpoint
+cannot be recovered. A `503` is not a missing job; don't start a replacement on
+that basis. After repairing a checkpoint read failure, an admin can request
+[one background recovery attempt](azure-deployment.md#recovering-from-a-busy-lock-or-inaccessible-retention-metadata)
+without restarting ingestion. The server saves
 the original cutoff, UUID and scan deadline, and checkpoints progress about
 every 30 seconds at scan-window boundaries. On the same mount it resumes from
 the last checkpoint. On a different mount it enumerates again but retains the

@@ -389,14 +389,15 @@ class PruneStartBody(BaseModel):
     confirmation: str = Field(max_length=16)
 
 
-def _retention(request: Request) -> RetentionService:
+def _retention(request: Request, *, require_loaded: bool = True) -> RetentionService:
     service = getattr(request.app.state, "retention_service", None)
     if service is None:
         raise HTTPException(503, "Online retention is not running")
-    try:
-        service.require_loaded()
-    except JobUnavailable as exc:
-        raise HTTPException(503, str(exc)) from exc
+    if require_loaded:
+        try:
+            service.require_loaded()
+        except JobUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
     return service
 
 
@@ -416,6 +417,14 @@ async def _prune_call(operation):
 @router.post("/blobs/prune", status_code=202)
 async def preview_blobs(body: PruneBody, request: Request) -> dict:
     return await _prune_call(_retention(request).preview(body.older_than))
+
+
+@router.post("/blobs/prune/recover", status_code=202)
+async def recover_blob_prune_checkpoint(request: Request) -> dict:
+    try:
+        return _retention(request, require_loaded=False).retry_checkpoint_read()
+    except JobConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/blobs/prune")

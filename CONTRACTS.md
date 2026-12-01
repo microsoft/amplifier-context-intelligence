@@ -24,7 +24,7 @@ extra checkpoint is written. The blocked-reader test also writes and reads a
 new blob before releasing the reader. A denial confined to an optional
 checkpoint must not stop ordinary writes when expiry can still be checked.
 
-If access to the **expiry ledger itself** is denied, HTTP startup and durable
+If the **expiry ledger itself** is inaccessible or untrustworthy, HTTP startup and durable
 event admission do not wait for it (the single-writer lock, identity store and
 queue must still work). An affected event stays queued; its blob cannot be
 published until the server can rule out a tombstone. The restart subprocess
@@ -32,6 +32,12 @@ in `tests/integration/test_retention_rollback.py` exercises authenticated
 ingestion in that state. `tests/integration/test_blob_pipeline.py` verifies
 the original event drains to a readable blob after access returns, without
 another POST. This is not a promise of unlimited queue capacity.
+
+An admin may explicitly retry a failed startup checkpoint read after restoring
+access on the same mount. Only one background recovery may run. GET, health
+checks, and event admission never trigger it. A failed decode, checkpoint
+rewrite, or uncertain confirmation is not eligible for an in-process retry.
+The retry does not reset job state, extend deadlines, or authorize deletion.
 
 ## RET-1 — Preview recovery is bounded and cannot authorize deletion
 

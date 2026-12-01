@@ -84,6 +84,9 @@ class RetentionService:
         self._last_wall = 0
         self._loaded = False
         self._recovery_task: asyncio.Task | None = None
+        # Set by the single maintenance thread; sampled only after its load exits.
+        self._load_phase = ("verify_root", r.LOCK)
+        self._read_retryable = False
 
     @classmethod
     async def open(
@@ -114,10 +117,37 @@ class RetentionService:
         try:
             await self._work(self._load_snapshot, coordinated=False)
         except Exception as exc:  # noqa: BLE001 - Disable retention, not ingestion.
-            logger.error("Online retention checkpoint unavailable (%s)", type(exc).__name__)
+            operation, component = self._load_phase
+            # A retry is safe only before decode has populated any job state
+            # or started a possible checkpoint rewrite/migration.
+            self._read_retryable = operation == "read_checkpoint" and isinstance(
+                exc, (OSError, r.UnsafeMetadataDirectory)
+            )
+            if isinstance(exc, OSError):
+                reason = f"reason=filesystem errno={exc.errno}"
+            elif isinstance(exc, r.UnsafeMetadataDirectory):
+                reason = exc.diagnostic
+            else:
+                reason = "reason=validation_or_recovery_failure"
+            logger.error(
+                "Online retention checkpoint unavailable: operation=%s component=%s %s",
+                operation, component, reason,
+            )
             return
         self._loaded = True
         self.resume_preview()
+
+    def retry_checkpoint_read(self) -> dict[str, str]:
+        """Explicit admin control; never replace the owner or retry a mutation."""
+        if not self.accepting or self._confirmation_uncertain or self._loaded:
+            raise JobConflict("No failed startup checkpoint read to retry")
+        task = self._recovery_task
+        if task is None or task.done():
+            if not self._read_retryable:
+                raise JobConflict("Checkpoint recovery requires operator investigation")
+            self._read_retryable = False
+            self._recovery_task = asyncio.create_task(self._recover())
+        return {"status": "recovering"}
 
     def require_loaded(self) -> None:
         if self._confirmation_uncertain:
@@ -171,8 +201,15 @@ class RetentionService:
         self.path = self._lifetime.root.path
 
     def _load_snapshot(self) -> None:
-        assert self._lifetime is not None
-        self._mount = self._mount_token(self._lifetime.root.fd)
+        lock = self._lifetime
+        assert lock is not None and lock.fd is not None
+        self._load_phase = ("verify_root", r.LOCK)
+        lock.root.check()
+        if r._identity(os.fstat(lock.fd)) != r._identity(
+            os.stat(r.LOCK, dir_fd=lock.root.fd, follow_symlinks=False)
+        ):
+            raise r.RetentionError("Blob-retention lock was replaced")
+        self._mount = self._mount_token(lock.root.fd)
         self._load()
 
     @staticmethod
@@ -299,14 +336,18 @@ class RetentionService:
         assert coordinator is not None
         rewrite = None
         migrate = False
+        self._load_phase = ("read_checkpoint", r.METADATA)
         with (
             coordinator.lease(),
             r.Root(self.path) as root,
             self._metadata(root) as ledger,
         ):
             # Allow the prerelease's larger v2-in-v1 slot only for migration.
+            self._load_phase = ("read_checkpoint", SNAPSHOT)
             current = self._read_snapshot(ledger, SNAPSHOT, PREVIEW_SNAPSHOT_LIMIT)
+            self._load_phase = ("read_checkpoint", PREVIEW_SNAPSHOT)
             preview = self._read_snapshot(ledger, PREVIEW_SNAPSHOT, PREVIEW_SNAPSHOT_LIMIT)
+            self._load_phase = ("decode_checkpoint", r.METADATA)
             confirmed, report, fingerprint = None, None, None
             if current is not None:
                 saved, foreign = self._decode_snapshot(current)
@@ -354,6 +395,7 @@ class RetentionService:
                     )
                     rewrite = self._save
         if (migrate or rewrite is not None) and self.accepting:
+            self._load_phase = ("rewrite_checkpoint", r.METADATA)
             with coordinator.lease(exclusive=True):
                 # A recovery read already in flight may finish during shutdown.
                 # Do not start a new checkpoint write after it returns.
