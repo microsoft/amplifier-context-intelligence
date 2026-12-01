@@ -451,6 +451,119 @@ def test_scan_cookie_survives_consumed_entry_deletion_and_directory_replacement(
     assert report.changed == previous + 1
 
 
+@pytest.mark.parametrize("fault", ["mode", "owner", "identity"])
+async def test_refused_first_preview_does_not_poison_ingestion(tmp_path, monkeypatch, fault):
+    from context_intelligence_server.blob_processor import process_event_data
+
+    store = AsyncDiskBlobStore(tmp_path)
+    service = await RetentionService.open(tmp_path)
+    observed = []
+    stat = os.stat
+    mkdir = os.mkdir
+
+    def projected_mkdir(name, mode=0o777, *, dir_fd=None):
+        mkdir(name, mode, dir_fd=dir_fd)
+        if dir_fd is not None and mode == 0o700:
+            observed.append(name)
+            if fault == "mode":
+                os.chmod(name, 0o755, dir_fd=dir_fd)
+
+    def projected_stat(name, *args, **kwargs):
+        st = stat(name, *args, **kwargs)
+        if kwargs.get("dir_fd") is not None and name in observed and fault != "mode":
+            fields = list(st)
+            index = 4 if fault == "owner" else 1  # st_uid or st_ino
+            fields[index] += 1
+            return os.stat_result(fields)
+        return st
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "mkdir", projected_mkdir)
+            patch.setattr(os, "stat", projected_stat)
+            app = FastAPI()
+            app.state.retention_service = service
+            app.include_router(router)
+            app.dependency_overrides[require_admin] = lambda: None
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.post("/admin/blobs/prune", json={"older_than": "60d"})
+            assert response.status_code == 503
+            assert "private expiry metadata directory" in response.text
+            assert observed and service.job is None and service.task is None
+            assert not (tmp_path / r.METADATA).exists()
+            event = {"raw": {"fixture": True}}
+            await process_event_data(event, store, "session", "node")
+            assert event["raw"] == {"$blob_ref": "ci-blob://session/node__raw"}
+            assert await store.read(event["raw"]["$blob_ref"]) == {"fixture": True}
+        # Without the failed mount policy, first admission can be retried.
+        assert await ready(service)
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("temp_state", ["new", "preexisting", "identity-mismatch"])
+async def test_rejected_checkpoint_temp_preserves_ledger(tmp_path, monkeypatch, temp_state):
+    from context_intelligence_server.blob_processor import process_event_data
+
+    await _completed_root(tmp_path)
+    service = await RetentionService.open(tmp_path)
+    store = AsyncDiskBlobStore(tmp_path)
+    before = _metadata_state(tmp_path)
+    path = tmp_path / r.METADATA / "current-preview.tmp"
+    if temp_state == "preexisting":
+        path.write_bytes(b"existing scratch")
+    stat = os.stat
+
+    def projected(name, *args, **kwargs):
+        st = stat(name, *args, **kwargs)
+        if name == path.name and kwargs.get("dir_fd") is not None:
+            fields = list(st)
+            fields[4] += 1  # foreign owner as reported by the mount
+            if temp_state == "identity-mismatch":
+                fields[1] += 1  # cannot establish ownership of this name
+            return os.stat_result(fields)
+        return st
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "stat", projected)
+            with pytest.raises(JobUnavailable):
+                await service.preview("60d")
+            data = {"result": {"fixture": True}}
+            if temp_state == "new":
+                assert not path.exists()
+                await process_event_data(data, store, "session", "during")
+                assert "$blob_ref" in data["result"]
+            else:
+                assert path.read_bytes() == (b"existing scratch" if temp_state == "preexisting" else b"")
+                with pytest.raises(r.UnsafeMetadataDirectory):
+                    await process_event_data(data, store, "session", "during")
+                assert data["result"] == {"fixture": True}
+        assert service.status()["state"] == "completed"  # no replacement UUID
+        assert {k: v for k, v in _metadata_state(tmp_path).items() if k != path.name} == before
+        assert await store.write("session", "old", {}) == "ci-blob://session/old"
+        with pytest.raises(r.BlobExpiredError):
+            await store.read("ci-blob://session/old")
+        uri = await store.write("session", "after", {"fixture": True})
+        assert await store.read(uri) == {"fixture": True}
+    finally:
+        await service.close()
+
+
+def test_metadata_stage_collision_is_not_adopted_or_removed(tmp_path, monkeypatch):
+    token = r.uuid.uuid4()
+    existing = tmp_path / f"{r.METADATA}.init-{token.hex}"
+    existing.mkdir()
+    marker = existing / "keep"
+    marker.touch()
+    monkeypatch.setattr(r.uuid, "uuid4", lambda: token)
+    with r.Root(tmp_path) as root, pytest.raises(FileExistsError):
+        r._ensure_metadata(root)
+    assert marker.is_file() and not (tmp_path / r.METADATA).exists()
+
+
 def _preview_data_state(root: Path) -> dict:
     """Ignore checkpoint metadata, not changes to payloads, directories or lock."""
     return {

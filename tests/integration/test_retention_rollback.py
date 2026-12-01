@@ -15,8 +15,8 @@ import pytest
 
 
 REPO = Path(__file__).resolve().parents[2]
-# Released 6.13.0, before preview checkpoints. Do not use a moving branch.
-PREVIOUS_RELEASE = "1622b48b05fcd93f935e5d55b962081a2c0cb229"
+# Deployed 6.13.0 build, before preview checkpoints. Not a moving tag.
+PREVIOUS_RELEASE = "93f9b864dacd632f4811fabc65390e27331fef1f"
 ADMIN = "retention-rollback-fixture-admin"
 PRUNE = "/admin/blobs/prune"
 
@@ -85,7 +85,14 @@ async def run():
                     status = await client.get("/status")
                     assert status.status_code == 200, status.text
             headers = {"Authorization": f"Bearer {admin}"}
-            if operation == "preview":
+            if operation == "unavailable":
+                recovery = main.app.state.retention_service._recovery_task
+                assert recovery is not None
+                await asyncio.wait_for(recovery, timeout=5)
+                response = await client.get(prune, headers=headers)
+                assert response.status_code == 503, response.text
+                assert "could not be recovered" in response.text
+            elif operation == "preview":
                 async with asyncio.timeout(10):
                     # Recovery may briefly gate maintenance, but not /status.
                     while True:
@@ -120,7 +127,8 @@ if job_id is not None:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Online retention uses Linux cursors")
 @pytest.mark.timeout(90)
-def test_release_reaches_status_after_unconfirmed_preview(tmp_path):
+@pytest.mark.parametrize("invalid_directory", [False, True], ids=["ready-preview", "unsafe-existing"])
+def test_release_reaches_status_after_unconfirmed_preview(tmp_path, invalid_directory):
     # A separate process ensures the release cannot import candidate modules.
     archived = subprocess.check_output(
         ["git", "archive", PREVIOUS_RELEASE, "context_intelligence_server"],
@@ -155,7 +163,7 @@ def test_release_reaches_status_after_unconfirmed_preview(tmp_path):
         "recovery": {"enabled": False},
     }))
 
-    def run(source, operation, preview_id=""):
+    def run(source, operation, preview_id="", *, startup_failure=False):
         child = subprocess.run(
             [sys.executable, "-I", "-c", WORKER, str(source), ADMIN, PRUNE, operation, preview_id],
             cwd=tmp_path,
@@ -168,8 +176,24 @@ def test_release_reaches_status_after_unconfirmed_preview(tmp_path):
             text=True,
             timeout=25,
         )
-        assert child.returncode == 0, child.stdout + child.stderr
+        if startup_failure:
+            assert child.returncode != 0
+            assert "RetentionError: Unsafe or replaced private expiry metadata directory" in child.stderr
+        else:
+            assert child.returncode == 0, child.stdout + child.stderr
         return child.stdout
+
+    metadata = root / ".ci-blob-retention"
+    if invalid_directory:
+        metadata.mkdir()
+        metadata.chmod(0o755)  # synthetic mount projection on disposable storage
+        identity = metadata.stat().st_ino
+        run(release, "baseline", startup_failure=True)
+        run(REPO, "unavailable")
+        assert metadata.stat().st_ino == identity
+        assert metadata.stat().st_mode & 0o777 == 0o755
+        assert not list(metadata.iterdir())
+        return
 
     run(release, "baseline")
     [job_id] = [
@@ -177,7 +201,6 @@ def test_release_reaches_status_after_unconfirmed_preview(tmp_path):
         for line in run(REPO, "preview").splitlines()
         if line.startswith("rollback_fixture_job_id=")
     ]
-    metadata = root / ".ci-blob-retention"
     # No checkpoint is edited or moved between stopping the candidate and
     # starting the previous server. The previous server must ignore the file.
     before = {p.name: p.read_bytes() for p in metadata.iterdir() if p.is_file()}

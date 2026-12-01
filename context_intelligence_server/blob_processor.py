@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from context_intelligence_server.blob_retention import UnsafeMetadataDirectory
+
 if TYPE_CHECKING:
     from context_intelligence_server.blob_store import BlobStore
 
@@ -79,7 +81,8 @@ async def process_event_data(
     - If absent or ``None``, skip.
     - Otherwise write the value to *blob_store* with key ``{node_id}__{field_name}``.
     - On success, replace the field with ``{'$blob_ref': uri}``.
-    - On failure, replace the field with ``{'$blob_error': 'write failed: <reason>'}``.
+    - An unsafe expiry directory holds the original queued event for retry.
+    - On other failures, replace the field with ``{'$blob_error': 'write failed: <reason>'}``.
 
     :func:`_lift_raw_fields` is called first to promote ``stop_reason``,
     ``finish_reason``, and ``usage`` from ``raw`` before it is offloaded.
@@ -98,6 +101,9 @@ async def process_event_data(
         try:
             uri = await blob_store.write(session_id, key, value)
             data[field_name] = {"$blob_ref": uri}
+        except UnsafeMetadataDirectory:
+            # Do not let an unavailable expiry check commit a lossy graph field.
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "blob_offload_failed session=%s field=%s node=%s: %s",

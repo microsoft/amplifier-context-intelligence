@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from context_intelligence_server.blob_retention import UnsafeMetadataDirectory
 from context_intelligence_server.blob_store import AsyncDiskBlobStore
 from context_intelligence_server.config import get_settings
 from context_intelligence_server.neo4j_store import (
@@ -99,6 +100,7 @@ def _is_transient_infra_error(exc: BaseException) -> bool:
             # lock/busy/operational failures must hold the queued record for a
             # later retry, never turn it into payload poison.
             sqlite3.OperationalError,
+            UnsafeMetadataDirectory,
         ),
     )
 

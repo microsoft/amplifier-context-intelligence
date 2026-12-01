@@ -567,12 +567,7 @@ class RetentionService:
         if len(body) > limit:
             raise r.RetentionError("Retention job checkpoint exceeds size limit")
         with r.Root(self.path) as root:
-            try:
-                os.mkdir(r.METADATA, 0o700, dir_fd=root.fd)
-            except FileExistsError:
-                created = False
-            else:
-                created = True
+            created = r._ensure_metadata(root)
             # Validate metadata without requiring writable ledger recovery.
             with self._metadata(root) as ledger:
                 assert ledger.fd is not None
@@ -586,17 +581,29 @@ class RetentionService:
     def _write_snapshot(ledger: r.Ledger, body: bytes, snapshot: str) -> None:
         name = snapshot.removesuffix(".json") + ".tmp"
         assert ledger.fd is not None
-        # A prior crash may leave this private regular file. Never follow it.
-        fd = os.open(
-            name,
-            os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-            dir_fd=ledger.fd,
-        )
+        flags = os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=ledger.fd)
+            created = True
+        except FileExistsError:
+            # A prior crash may leave this file. Never follow or clean it up.
+            fd = os.open(name, flags, dir_fd=ledger.fd)
+            created = False
         with os.fdopen(fd, "wb") as stream:
             st = os.fstat(stream.fileno())
-            if not r._regular(st) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
-                raise r.RetentionError("Unsafe retention checkpoint temporary file")
+            named = os.stat(name, dir_fd=ledger.fd, follow_symlinks=False)
+            if r._identity(named) != r._identity(st):
+                raise r.UnsafeMetadataDirectory("Retention checkpoint temporary file was replaced")
+            if any(
+                not r._regular(s) or s.st_uid != os.geteuid() or s.st_mode & 0o077
+                for s in (named, st)
+            ):
+                # Only this attempt's empty staging file, under the maintenance
+                # writer lease; never remove a previous checkpoint, tmp or DB.
+                if created and st.st_size == 0:
+                    os.unlink(name, dir_fd=ledger.fd)
+                    os.fsync(ledger.fd)
+                raise r.UnsafeMetadataDirectory("Unsafe retention checkpoint temporary file")
             os.ftruncate(stream.fileno(), 0)
             stream.write(body)
             stream.flush()
@@ -686,7 +693,10 @@ class RetentionService:
             )
             self._save_preview(job, report, cursor, progress)
 
-        await self._work(admit, exclusive=True)
+        try:
+            await self._work(admit, exclusive=True)
+        except r.UnsafeMetadataDirectory as exc:
+            raise JobUnavailable(str(exc)) from exc
         self.job, self.report, self._cursor = job, report, cursor
         self._progress = progress
         self._scan_deadline = self._deadline(job["preview_deadline_ns"])

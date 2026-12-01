@@ -507,6 +507,51 @@ def _digest_of(key: str) -> str:
     return hashlib.sha256(b"ci-blob-event-key:v1\x00" + key.encode("utf-8")).hexdigest()
 
 
+async def test_unsafe_existing_expiry_directory_holds_then_drains_original_event(
+    integration_env, tmp_path, monkeypatch
+):
+    from context_intelligence_server import main, registry as registry_module
+    from context_intelligence_server.blob_retention import METADATA
+
+    metadata = tmp_path / "blobs" / METADATA
+    metadata.mkdir()
+    metadata.chmod(0o755)
+    original = metadata.stat().st_ino
+    session = "storage-recovery-fixture"
+    data = {"fixture": True}
+    held = asyncio.Event()
+    record_retry = registry_module.SessionRegistry.record_write_retry
+
+    def on_retry(reg):
+        record_retry(reg)
+        held.set()
+
+    monkeypatch.setattr(registry_module.SessionRegistry, "record_write_retry", on_retry)
+    task = asyncio.create_task(
+        _drive_event(integration_env, tmp_path, monkeypatch, session, "tool:post", data)
+    )
+    try:
+        await asyncio.wait_for(held.wait(), 5)
+        qm = main.app.state.registry.queue_manager
+        assert await qm.pending_count(session) == 1
+        assert not await qm.read_dead_letters(session)
+        assert not (metadata.parent / session / "blobs").exists()
+        # Model provider correction on the SAME disposable directory. No
+        # replay POST, ledger replacement, process restart or prune request.
+        metadata.chmod(0o700)
+        run = await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert metadata.stat().st_ino == original
+    assert not list(metadata.iterdir())
+    assert len(run.writes) >= 2
+    ref = json.loads(run.node["data"])["result"]
+    assert set(ref) == {"$blob_ref"} and await run.store.read(ref["$blob_ref"]) == data
+    assert not await qm.read_dead_letters(session)
+
+
 class TestSeparatorEventNameBlobBoundary:
     @pytest.mark.parametrize(
         "event_name",
