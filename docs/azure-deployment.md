@@ -722,19 +722,51 @@ behavior. Ask the platform owner for a supported mount that meets the above
 requirements and verify it on disposable equivalent storage using the API UID.
 Keep manual and scheduled retention paused if the platform cannot provide it.
 
-**If a preview was refused:** no returned UUID is not proof that the volume
-is unchanged. Older builds could leave the directory behind before saving a
-checkpoint; even 6.13.0 checks it during startup. Rolling back the image does
-not roll back the share. Preserve the directory, ledger, journals and lock;
-do not reset metadata, loosen permissions or redirect blobs to ephemeral disk.
-An existing unsafe directory must fail closed even if it appears empty.
-With the guarded writer, affected events stay queued for a later attempt;
-monitor queue depth and capacity while the storage owner restores the required
-view. Verify a **new** ordinary blob reference resolves and its event drains.
-HTTP readiness alone does not establish successful offload. Fields previously
-committed as `$blob_error` have no per-field retry: recovery of new writes does
-not backfill those fields. Historical repair requires a separately authorized,
-retained original source.
+#### Recovering from a busy lock or inaccessible retention metadata
+
+Pause new retention requests and keep one writer. Do **not** delete, rename or
+recreate the lock, metadata directory, ledger or journals. A refused preview
+with no job ID can still have left a directory on older builds. Rolling back
+the image does not roll back the share; even 6.13.0 checks it during startup.
+Use the server error, not the mere presence of a file, to choose the next step:
+
+- **`Blob root is busy`:** The advisory lock on `.ci-blob-retention.lock`
+  conflicts with a live handle. The file normally remains after release. Have
+  the operator identify the owning service, revision or maintenance process;
+  let it finish or stop it gracefully in an authorized handoff. Closing the
+  last owning handle releases the lock. If all known owners have exited but
+  SMB still reports a conflict, ask the storage owner to diagnose the handle.
+  Unlinking the lock could allow two writers using different file identities.
+- **`Unsafe or replaced private expiry metadata directory` or access denied:**
+  This is not evidence of a lock holder. Have the storage owner check the
+  effective UID, mode, path/descriptor identity and access **as seen from the
+  API mount**, then restore the required access to the **same existing state**.
+  If identity or integrity cannot be established, leave retention off and
+  escalate rather than adopting an empty directory. With 6.13.2, an event held
+  because this expiry check was denied retries from its durable queue when
+  access returns; no second POST or restart is needed for that event. Monitor
+  queue depth and free space during the outage. Older builds may instead have
+  committed `$blob_error`.
+- **Only the retention checkpoint is unreadable:** If the expiry ledger can
+  still be checked, ordinary blob writes can continue. If the admin status
+  says `Online retention checkpoint could not be recovered`, startup recovery
+  has already failed for this process. After fixing access, the service owner
+  can schedule a graceful, nonoverlapping restart to reload it. Check with
+  authenticated `GET /admin/blobs/prune`: expect the recovered job or the
+  specific `404 No matching current blob-prune job`. Do not POST a new preview
+  or confirm an apply to test recovery.
+
+If the ledger is **corrupt** or SQLite reports a journal needing recovery, do
+not treat it as a permission problem or remove the journal. Preserve the state
+and escalate; the documented [offline procedure](service-setup.md#offline-maintenance-window-required)
+for a valid hot journal requires a separately authorized window and confirmation.
+It is not an unlock command and can delete eligible payloads.
+
+Verify ingestion with a non-sensitive test event: confirm it drains and its
+**new** blob reference resolves. `/status` 200 or `/events` 202 alone is not
+proof of a completed write. This does not backfill historical `$blob_error`
+fields; repairing those requires a retained original source and separate
+authorization.
 
 Before enabling an unattended job, resolve the provisioning and credential
 prerequisites below. If the deployed server's storage or writer configuration
