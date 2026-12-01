@@ -13,7 +13,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import os
 import socket
+import sqlite3
+import threading
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from types import SimpleNamespace
@@ -559,6 +562,142 @@ async def test_unsafe_existing_expiry_directory_holds_then_drains_original_event
     ref = json.loads(run.node["data"])["result"]
     assert set(ref) == {"$blob_ref"} and await run.store.read(ref["$blob_ref"]) == data
     assert not await qm.read_dead_letters(session)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["ledger-replaced", "sqlite-read", "invalid-schema", "corrupt-ledger", "metadata-io"],
+)
+async def test_expiry_lookup_failure_holds_then_drains_original_event(
+    integration_env, tmp_path, monkeypatch, caplog, fault
+):
+    """RST-1: never acknowledge an offloaded field whose expiry is unknown."""
+    from context_intelligence_server import blob_retention as r
+    from context_intelligence_server import main, registry as registry_module
+
+    blob_root = tmp_path / "blobs"
+    expired_uri = "ci-blob://expired-fixture/old"
+    with (
+        r.RootLock(blob_root, exclusive=True) as lock,
+        r.Ledger(lock.root, writable=True) as ledger,
+    ):
+        ledger.journal([r.Candidate(expired_uri, (1, 2, 3, 4, 5), 0)])
+    database = blob_root / r.METADATA / r.DATABASE
+    original = database.read_bytes()
+    original_inode = database.stat().st_ino
+    unavailable = threading.Event()
+    unavailable.set()
+    detail = "fixture-private-path-and-payload-" + "x" * 2048
+    real_connect, real_scandir = sqlite3.connect, os.scandir
+    replacements = []
+
+    if fault == "invalid-schema":
+        with sqlite3.connect(database) as db:
+            db.execute("DROP TABLE expiry")
+    elif fault == "corrupt-ledger":
+        database.write_bytes(b"not a SQLite database")
+
+    class ReadFailure(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if unavailable.is_set() and sql.startswith("SELECT 1 FROM expiry"):
+                raise sqlite3.OperationalError(detail)
+            return super().execute(sql, *args, **kwargs)
+
+    def connected(path, *args, **kwargs):
+        if str(path).startswith(database.as_uri()):
+            if fault == "sqlite-read":
+                kwargs["factory"] = ReadFailure
+            db = real_connect(path, *args, **kwargs)
+            if fault == "ledger-replaced" and unavailable.is_set():
+                # Replace after Ledger pinned the file, before its next check.
+                replacement = tmp_path / "replacement.sqlite3"
+                replacement.write_bytes(original)
+                os.replace(replacement, database)
+                replacements.append(database.stat().st_ino)
+            return db
+        return real_connect(path, *args, **kwargs)
+
+    def scanned(fd):
+        if (
+            fault == "metadata-io"
+            and unavailable.is_set()
+            and isinstance(fd, int)
+            and r._identity(os.fstat(fd)) == r._identity(database.parent.stat())
+        ):
+            raise OSError(detail)
+        return real_scandir(fd)
+
+    held = asyncio.Event()
+    record_retry = registry_module.SessionRegistry.record_write_retry
+
+    def on_retry(reg):
+        record_retry(reg)
+        # Exceed the helper's poison delivery budget (3), not just one attempt.
+        if reg._write_retries_total >= 4:
+            held.set()
+
+    monkeypatch.setattr(sqlite3, "connect", connected)
+    monkeypatch.setattr(os, "scandir", scanned)
+    monkeypatch.setattr(registry_module.SessionRegistry, "record_write_retry", on_retry)
+    session = "lookup-recovery-fixture"
+    data = {"fixture": "original event"}
+    task = asyncio.create_task(
+        _drive_event(integration_env, tmp_path, monkeypatch, session, "tool:post", data)
+    )
+    held_task = asyncio.create_task(held.wait())
+    try:
+        await asyncio.wait_for(
+            asyncio.wait([task, held_task], return_when=asyncio.FIRST_COMPLETED), 5
+        )
+        qm = main.app.state.registry.queue_manager
+        assert await qm.pending_count(session) == 1
+        assert held.is_set()
+        assert not await qm.read_dead_letters(session)
+        queued = await qm.read_batch(session, 1)
+        assert json.loads(queued.lines[0])["data"]["result"] == data
+        assert not (blob_root / session / "blobs").exists()
+        retries = [
+            record.getMessage()
+            for record in caplog.records
+            if "drain_batch_transient_retry" in record.getMessage()
+        ]
+        assert retries and all("expiry" in message.lower() for message in retries)
+        assert all(
+            "fixture-private-path-and-payload-" not in message
+            and str(tmp_path) not in message
+            for message in retries
+        )
+        assert all(
+            record.exc_info is None
+            for record in caplog.records
+            if "drain_batch_transient_retry" in record.getMessage()
+        )
+        assert not any(
+            "blob_offload_failed" in record.getMessage() for record in caplog.records
+        )
+        if fault == "ledger-replaced":
+            assert replacements and replacements[0] != original_inode
+        # Only disposable fixtures are repaired. No second POST or replay.
+        unavailable.clear()
+        if fault in ("invalid-schema", "corrupt-ledger"):
+            database.write_bytes(original)
+        run = await task
+    finally:
+        unavailable.clear()
+        for pending in (task, held_task):
+            if not pending.done():
+                pending.cancel()
+        await asyncio.gather(task, held_task, return_exceptions=True)
+
+    assert len(run.writes) >= 5
+    ref = json.loads(run.node["data"])["result"]
+    assert set(ref) == {"$blob_ref"} and await run.store.read(ref["$blob_ref"]) == data
+    assert not await qm.read_dead_letters(session)
+    # Restoring lookup access cannot weaken an unrelated real tombstone.
+    assert await run.store.write("expired-fixture", "old", data) == expired_uri
+    assert not (blob_root / "expired-fixture").exists()
+    with pytest.raises(r.BlobExpiredError):
+        await run.store.read(expired_uri)
 
 
 class TestSeparatorEventNameBlobBoundary:

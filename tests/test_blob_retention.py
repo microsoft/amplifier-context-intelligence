@@ -231,6 +231,92 @@ def test_corrupt_ledger_fails_loud_without_unlink(tmp_path):
     assert old.exists() and database.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    "failure_type",
+    [
+        r.RetentionError,
+        r.UnsafeMetadataDirectory,
+        OSError,
+        PermissionError,
+        FileNotFoundError,
+        sqlite3.OperationalError,
+        sqlite3.DatabaseError,
+    ],
+    ids=[
+        "validation",
+        "unsafe",
+        "io",
+        "denied",
+        "vanished",
+        "sqlite-read",
+        "sqlite-corrupt",
+    ],
+)
+@pytest.mark.parametrize("phase", ["open", "contains"])
+def test_expiry_lookup_classifies_only_trusted_ledger_failures(
+    tmp_path, monkeypatch, failure_type, phase
+):
+    failure = failure_type("fixture-sensitive")
+
+    def fail(*args):
+        raise failure
+
+    with r.Root(tmp_path) as root, monkeypatch.context() as m:
+        m.setattr(r.Ledger, "__enter__" if phase == "open" else "contains", fail)
+        with pytest.raises(r.UnsafeMetadataDirectory) as caught:
+            r.expired(root, "ci-blob://session/key")
+    assert caught.value.__cause__ is failure
+    assert "fixture-sensitive" not in str(caught.value)
+    assert len(str(caught.value)) < 100
+    assert "expiry" in str(caught.value).lower()
+
+
+@pytest.mark.parametrize(
+    "failure", [ValueError("uri"), TypeError("bug"), RuntimeError("bug")]
+)
+def test_expiry_lookup_does_not_reclassify_programming_errors(
+    tmp_path, monkeypatch, failure
+):
+    def fail(*args):
+        raise failure
+
+    monkeypatch.setattr(r.Ledger, "contains", fail)
+    with r.Root(tmp_path) as root, pytest.raises(type(failure)) as caught:
+        r.expired(root, "ci-blob://session/key")
+    assert caught.value is failure
+
+
+@pytest.mark.parametrize("metadata_exists", [False, True])
+def test_expiry_lookup_missing_ledger_is_not_a_fault(tmp_path, metadata_exists):
+    if metadata_exists:
+        (tmp_path / r.METADATA).mkdir(mode=0o700)
+    before = list(tmp_path.rglob("*"))
+    with r.Root(tmp_path) as root:
+        assert r.expired(root, "ci-blob://session/key") is False
+        with pytest.raises(ValueError):
+            r.expired(root, "ci-blob://session/../key")
+    assert list(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("failure", [OSError("payload"), TypeError("payload")])
+async def test_payload_fault_is_not_an_expiry_lookup_fault(
+    tmp_path, monkeypatch, failure
+):
+    from context_intelligence_server import blob_store
+    from context_intelligence_server.blob_processor import process_event_data
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(blob_store.json, "dumps", fail)
+    with pytest.raises(type(failure)) as caught:
+        await AsyncDiskBlobStore(tmp_path).write("session", "key", {})
+    assert caught.value is failure
+    data = {"result": {}}
+    await process_event_data(data, AsyncDiskBlobStore(tmp_path), "session", "node")
+    assert data["result"] == {"$blob_error": f"write failed: {failure}"}
+
+
 def test_existing_empty_ledger_still_fails_closed(tmp_path):
     old = payload(tmp_path)
     metadata = tmp_path / r.METADATA
@@ -240,10 +326,15 @@ def test_existing_empty_ledger_still_fails_closed(tmp_path):
     for operation in (
         lambda: r.preview(tmp_path, CUTOFF),
         lambda: r.apply(tmp_path, CUTOFF, lambda _: True),
-        lambda: asyncio.run(AsyncDiskBlobStore(tmp_path).write("session", "new", {})),
     ):
         with pytest.raises(r.RetentionError, match="Invalid expiry ledger schema"):
             operation()
+    with pytest.raises(
+        r.UnsafeMetadataDirectory, match="metadata validation failed"
+    ) as exc:
+        asyncio.run(AsyncDiskBlobStore(tmp_path).write("session", "new", {}))
+    assert isinstance(exc.value.__cause__, r.RetentionError)
+    assert "Invalid expiry ledger schema" in str(exc.value.__cause__)
     assert old.exists() and database.read_bytes() == b""
     assert not (old.parent / "new.json").exists()
 
@@ -1104,8 +1195,9 @@ async def test_physical_read_precedes_corrupt_ledger(tmp_path):
         Path(await store.dump("ci-blob://session/old", tmp_path / "dump")).read_bytes()
         == old.read_bytes()
     )
-    with pytest.raises(sqlite3.DatabaseError):
+    with pytest.raises(r.UnsafeMetadataDirectory, match="database read failed") as exc:
         await store.read("ci-blob://session/missing")
+    assert isinstance(exc.value.__cause__, sqlite3.DatabaseError)
 
 
 async def test_standalone_operations_refuse_symlink_ancestor(tmp_path):

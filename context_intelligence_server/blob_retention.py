@@ -69,6 +69,8 @@ class RetentionError(RuntimeError):
 class UnsafeMetadataDirectory(RetentionError):
     """Expiry cannot be trusted. This is a storage fault, not a bad event."""
 
+    diagnostic = "reason=metadata_guard"
+
 
 class BlobExpiredError(FileNotFoundError):
     """The physical payload is absent and its URI has an expiry record."""
@@ -376,15 +378,29 @@ def _check_private_dir(root: Root, name: str, fd: int) -> None:
     pinned = os.fstat(fd)
     if _identity(st) != _identity(pinned):
         reason = "path/descriptor identity mismatch"
+        diagnostic = (
+            f"reason=identity path_dev={st.st_dev} path_ino={st.st_ino} "
+            f"fd_dev={pinned.st_dev} fd_ino={pinned.st_ino}"
+        )
     elif st.st_uid != os.geteuid() or pinned.st_uid != os.geteuid():
         reason = "owner differs from service uid"
+        diagnostic = (
+            f"reason=owner expected_uid={os.geteuid()} path_uid={st.st_uid} "
+            f"fd_uid={pinned.st_uid}"
+        )
     elif (st.st_mode | pinned.st_mode) & 0o077:
         reason = "group/other permission bits set"
+        diagnostic = (
+            f"reason=permissions forbidden_bits=0077 path_mode={stat.S_IMODE(st.st_mode):04o} "
+            f"fd_mode={stat.S_IMODE(pinned.st_mode):04o}"
+        )
     else:
         return
-    raise UnsafeMetadataDirectory(
+    error = UnsafeMetadataDirectory(
         f"Unsafe or replaced private expiry metadata directory: {reason}"
     )
+    error.diagnostic = diagnostic
+    raise error
 
 
 def _ensure_metadata(root: Root) -> bool:
@@ -600,10 +616,21 @@ def expired(root: Root, uri: str) -> bool:
     try:
         with Ledger(root) as ledger:
             return ledger.contains(uri)
-    except PermissionError as exc:
-        # The expiry lookup, not the payload operation, was denied. Never
-        # interpret EACCES as an absent tombstone or acknowledge a lost field.
-        raise UnsafeMetadataDirectory("Access denied to expiry metadata") from exc
+    except (RetentionError, OSError, sqlite3.Error) as exc:
+        # Only the trusted-ledger read is classified here, never payload I/O
+        # or URI/programming errors. A missing ledger returns False above;
+        # an unreadable/invalid one cannot rule out a tombstone. Keep the
+        # original cause, but do not emit arbitrary paths or SQLite text in
+        # the drainer's retry message.
+        if isinstance(exc, PermissionError):
+            message = "Access denied to expiry metadata"
+        elif isinstance(exc, sqlite3.Error):
+            message = "Expiry lookup unavailable: database read failed"
+        elif isinstance(exc, OSError):
+            message = "Expiry lookup unavailable: metadata I/O failed"
+        else:
+            message = "Expiry lookup unavailable: metadata validation failed"
+        raise UnsafeMetadataDirectory(message) from exc
 
 
 def _matches(root: Root, item: Candidate) -> bool:

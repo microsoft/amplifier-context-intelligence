@@ -743,18 +743,30 @@ Use the server error, not the mere presence of a file, to choose the next step:
   API mount**, then restore the required access to the **same existing state**.
   If identity or integrity cannot be established, leave retention off and
   escalate rather than adopting an empty directory. With 6.13.2, an event held
-  because this expiry check was denied retries from its durable queue when
-  access returns; no second POST or restart is needed for that event. Monitor
-  queue depth and free space during the outage. Older builds may instead have
-  committed `$blob_error`.
+  because expiry could not be checked retries from its durable queue. This
+  includes an unreadable, replaced or invalid ledger and SQLite read failures.
+  Once that same ledger is trustworthy again, no second event POST or restart
+  is needed. Monitor queue depth and free space: retries do not repair
+  corruption or create more capacity. Older builds may have committed `$blob_error`.
 - **Only the retention checkpoint is unreadable:** If the expiry ledger can
   still be checked, ordinary blob writes can continue. If the admin status
   says `Online retention checkpoint could not be recovered`, startup recovery
-  has already failed for this process. After fixing access, the service owner
-  can schedule a graceful, nonoverlapping restart to reload it. Check with
-  authenticated `GET /admin/blobs/prune`: expect the recovered job or the
-  specific `404 No matching current blob-prune job`. Do not POST a new preview
-  or confirm an apply to test recovery.
+  has failed. On 6.13.2, look for `operation`, `component`, and `reason` in the
+  server log. After repairing an access or I/O failure during `read_checkpoint`
+  on the same mount, an admin can send **`POST /admin/blobs/prune/recover`**
+  (no body). `202` means a background read is pending, not that recovery
+  succeeded. Check with authenticated `GET /admin/blobs/prune`: expect the
+  recovered job or the specific `404 No matching current blob-prune job`.
+  GET never initiates recovery. A recovered unconfirmed job retains its UUID,
+  cutoff and deadlines; a confirmed deletion does not resume.
+
+  The recovery POST is not a general reset. It returns `409` when healthy,
+  shutting down, or when the failure was not a retryable read (for example,
+  corrupt checkpoint contents, an uncertain confirmation, a failed rewrite or
+  a replaced ownership lock). Investigate rather than looping. If a reload is
+  required after that investigation, use a graceful, nonoverlapping restart
+  against trustworthy storage. Do not start a new preview or confirm an apply
+  to test recovery.
 
 If the ledger is **corrupt** or SQLite reports a journal needing recovery, do
 not treat it as a permission problem or remove the journal. Preserve the state

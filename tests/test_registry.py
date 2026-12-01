@@ -3132,6 +3132,90 @@ class TestTransientInfraFailuresAreNeverDeadLettered:
             "failed to obtain a connection from the pool within 30.0s (timeout)"
         )
 
+    @pytest.mark.parametrize("start_in_isolation", [False, True])
+    @pytest.mark.parametrize(
+        ("base", "cap"),
+        [
+            pytest.param(0.05, 30.0, id="default"),
+            pytest.param(0.001, 16.0, id="later-cap"),
+            pytest.param(0.125, 0.5, id="early-cap"),
+            pytest.param(1.0, 0.25, id="base-above-cap"),
+            pytest.param(0.0, 30.0, id="zero-base"),
+            pytest.param(0.05, 0.0, id="zero-cap"),
+        ],
+    )
+    async def test_prolonged_transient_backoff_is_bounded(
+        self,
+        reg_qm: tuple[SessionRegistry, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        start_in_isolation: bool,
+        base: float,
+        cap: float,
+    ) -> None:
+        """Keep the schedule past the old overflow, including isolation resets."""
+        reg, qm = reg_qm
+        sid = "s-prolonged-transient"
+        worker = SessionWorker(
+            session_id=sid, workspace="/ws", services=HookStateService(workspace="/ws")
+        )
+        reg._register_for_test(worker)
+        reg._max_delivery_attempts = 1
+        monkeypatch.setattr(registry_module, "_TRANSIENT_BACKOFF_BASE", base)
+        monkeypatch.setattr(registry_module, "_TRANSIENT_BACKOFF_CAP", cap)
+        monkeypatch.setattr(registry_module, "process_event", AsyncMock())
+        monkeypatch.setattr(qm, "commit", AsyncMock(wraps=qm.commit))
+        monkeypatch.setattr(qm, "dead_letter", AsyncMock(wraps=qm.dead_letter))
+
+        failures: list[Exception] = []
+        if start_in_isolation:
+            failures.append(RuntimeError("isolate the batch"))
+        failures.extend(ConnectionError("storage unavailable") for _ in range(1100))
+        # A deterministic failure resets the schedule; the transient failure
+        # during real line isolation starts it again, then normal retries double.
+        failures.append(RuntimeError("isolate the batch again"))
+        failures.extend(ConnectionError("storage unavailable") for _ in range(4))
+        monkeypatch.setattr(
+            worker.services.graph, "flush", AsyncMock(side_effect=[*failures, None])
+        )
+        monkeypatch.setattr(worker.services.graph, "close", AsyncMock())
+        monkeypatch.setattr(worker.services.graph, "discard_buffer", MagicMock())
+
+        delays: list[float] = []
+
+        async def record_sleep(delay: float) -> None:
+            qm.commit.assert_not_awaited()
+            qm.dead_letter.assert_not_awaited()
+            delays.append(delay)
+
+        # Advance every attempt immediately, without wall-clock backoff.
+        monkeypatch.setattr(registry_module.asyncio, "sleep", record_sleep)
+        committed = asyncio.Event()
+        reg.on_batch_written = lambda *_: committed.set()
+        await qm.append(sid, _line("tool:pre", "/ws", {"session_id": sid}))
+        task = asyncio.create_task(reg.drain_worker(worker, flush_timeout=60.0))
+        waiter = asyncio.create_task(committed.wait())
+        try:
+            await asyncio.wait_for(
+                asyncio.wait((task, waiter), return_when=asyncio.FIRST_COMPLETED), 5
+            )
+            if task.done():
+                task.result()  # Surface overflow immediately, not as a wait timeout.
+            assert committed.is_set()
+        finally:
+            task.cancel()
+            waiter.cancel()
+            await asyncio.gather(task, waiter, return_exceptions=True)
+
+        # Use the original arithmetic only for small, safe exponents.
+        early = [min(base * (2**exponent), cap) for exponent in range(64)]
+        assert delays[:64] == early
+        assert delays[64:1100] == [early[-1]] * (1100 - 64)
+        assert delays[1100:] == early[:4]
+        qm.commit.assert_awaited_once()
+        qm.dead_letter.assert_not_awaited()
+        assert await qm.pending_count(sid) == 0
+        assert reg.pipeline_counters()["written_total"] == 1
+
     @pytest.mark.asyncio
     async def test_pool_timeout_holds_the_event_and_recovers_it(
         self, reg_qm: tuple[SessionRegistry, Any], caplog: pytest.LogCaptureFixture

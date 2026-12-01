@@ -763,6 +763,8 @@ class SessionRegistry:
         # Separate from `attempts` on purpose: the poison budget is finite and
         # ends in a dead-letter, the transient one is unbounded and never does.
         transient_attempts = 0
+        # Double the prior capped delay, never an unbounded integer exponent.
+        delay = 0.0
 
         batch: Batch | None = None
         committed_records: list[Record] | None = None
@@ -873,7 +875,9 @@ class SessionRegistry:
                         transient_attempts += 1
                         self.record_write_retry()
                         delay = min(
-                            _TRANSIENT_BACKOFF_BASE * (2 ** (transient_attempts - 1)),
+                            _TRANSIENT_BACKOFF_BASE
+                            if transient_attempts == 1
+                            else delay * 2,
                             _TRANSIENT_BACKOFF_CAP,
                         )
                         if (
@@ -938,7 +942,8 @@ class SessionRegistry:
                             transient_attempts += 1
                             delay = min(
                                 _TRANSIENT_BACKOFF_BASE
-                                * (2 ** (transient_attempts - 1)),
+                                if transient_attempts == 1
+                                else delay * 2,
                                 _TRANSIENT_BACKOFF_CAP,
                             )
                             logger.warning(
