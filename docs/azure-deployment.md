@@ -714,13 +714,13 @@ check nor that an apply is safe.
    and rollback-journal durability. Preserve the ledger across remounts and
    allow only one writer, including during revision handoff.
 
-This is a requirement on the **share as mounted in the API container**, not a
-storage-account role or SKU to select. The Amplifier Online v2 deploy skill's
-`references/manifest.md` documents only `mount_path`, `size_gib`, and `tier`
-for `services.api.volume`; none selects ownership, private modes, or inode
-behavior. Ask the platform owner for a supported mount that meets the above
-requirements and verify it on disposable equivalent storage using the API UID.
-Keep manual and scheduled retention paused if the platform cannot provide it.
+In `amplifier-online.yaml`, `services.api.volume.mount_options` sets
+`dir_mode=0700,file_mode=0600` for the entire `/data` SMB mount. These options
+set the mode bits the API sees; they do not set the owning UID, change share
+access controls, or guarantee stable file identity. Verify the requirements
+above on equivalent disposable storage using the API UID. Keep retention paused
+if they are not met. After a production remount, verify a **new** blob writes
+and reads back before resuming pruning; quiet logs alone do not prove a write.
 
 #### Recovering from a busy lock or inaccessible retention metadata
 
