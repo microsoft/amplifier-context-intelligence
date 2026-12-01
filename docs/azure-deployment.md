@@ -667,7 +667,7 @@ policy, or obtain/refresh Azure credentials. The setup below consists of
 **operator actions requiring approval**, not actions performed by deployment or
 by reading this guide.
 
-For a **manual preview or apply**, use the [online operator procedure](service-setup.md#online-keep-ingestion-available). It does not require a scheduled job, a managed identity, or any Azure provisioning. The remainder of this section is only for configuring unattended execution.
+For a **manual preview or apply**, use the [online operator procedure](service-setup.md#online-keep-ingestion-available). The storage and single-writer prerequisites below apply to both manual and scheduled requests. A manual request does not require a scheduled job or a job identity.
 
 ### 1. Check the server deployment prerequisites
 
@@ -680,19 +680,47 @@ This is an application compatibility check, not a procedure for operators to
 retest Azure Files durability before each run. A successful mount or preview
 alone does not establish compatibility for deletion.
 
-**Before the first preview on a shared mount:** the API must see a persistent,
-service-owned `.ci-blob-retention` directory with no group/other permission
-bits, private service-owned checkpoint files, and stable identity between a
-no-follow path lookup and the open descriptor. Requesting `0700`/`0600` at
-creation does not establish what an SMB client or another principal sees.
-The Amplifier Online v2 deploy skill's `references/manifest.md` documents only
-`mount_path`, `size_gib`, and `tier` for `services.api.volume` (Azure Files
-SMB). None selects ownership, permissions, or inode behavior. Do not add
-undocumented keys. Ask the platform owner for an enforced private namespace
-for the service UID on the **same persistent state**, including stable
-path/descriptor identity and required locking, rename and synchronization
-support. Verify on disposable equivalent storage, with one nonoverlapping
-writer. Keep manual and scheduled retention paused until then.
+#### Why ingestion can write blobs but retention can refuse the same share
+
+| Path | Who may call it | What the API process does on `/data` |
+| --- | --- | --- |
+| `POST /events` | A caller with data-write access to the workspace | Appends the event to the durable queue before returning `202`. The drainer later checks existing expiry records, then writes, syncs and renames a temporary payload under `/data/blobs/<session>/blobs/`. It does not create a retention checkpoint. |
+| `POST /admin/blobs/prune` (preview) | A server admin | Before scanning or returning a job ID, writes a private checkpoint under `/data/blobs/.ci-blob-retention/`. Preview does not delete payloads. A separately confirmed apply records expiry in `expiry.sqlite3` **before** deleting a payload, so replay cannot recreate it. |
+
+Ordinary writes do not create a missing expiry directory, but once it exists
+they must be able to check it. That is how a failed first preview on an older
+build could affect later writes even though no job ID was returned.
+
+The HTTP credentials authorize different operations; they do not become
+filesystem credentials. Both paths run as the **same API process UID** through
+the same Azure Files SMB mount, not the Azure Blob Storage API. Granting the
+caller more Azure RBAC or making the share generally writable does not satisfy
+the private-directory check. A successful payload write proves neither that
+check nor that an apply is safe.
+
+**What the storage/platform owner must provide before enabling retention:**
+
+1. On the **same persistent share**, the API UID can traverse and write the
+   blob root and create a private metadata directory. Inside the container,
+   `.ci-blob-retention` must be owned by the process's effective UID and have
+   **no group or other permission bits** (`0700` is the requested directory
+   mode; `0600` is the requested checkpoint file mode). Metadata entries must
+   be service-owned regular files with one link, not symlinks. The backing
+   access controls must also prevent other share clients from modifying or
+   replacing this state; showing private mode bits to one client is not enough.
+2. A no-follow lookup of the directory and the open descriptor must identify
+   the same object (`st_dev`, `st_ino`). The mount must support advisory locks,
+   atomic rename/replace, file **and directory** `fsync`, and SQLite locking
+   and rollback-journal durability. Preserve the ledger across remounts and
+   allow only one writer, including during revision handoff.
+
+This is a requirement on the **share as mounted in the API container**, not a
+storage-account role or SKU to select. The Amplifier Online v2 deploy skill's
+`references/manifest.md` documents only `mount_path`, `size_gib`, and `tier`
+for `services.api.volume`; none selects ownership, private modes, or inode
+behavior. Ask the platform owner for a supported mount that meets the above
+requirements and verify it on disposable equivalent storage using the API UID.
+Keep manual and scheduled retention paused if the platform cannot provide it.
 
 **If a preview was refused:** no returned UUID is not proof that the volume
 is unchanged. Older builds could leave the directory behind before saving a
