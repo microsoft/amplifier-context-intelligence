@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import hashlib
 import os
 import re
 import sqlite3
@@ -18,7 +19,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Self
@@ -731,6 +732,42 @@ class ScanCursor:
     done: bool = False
 
 
+PREVIEW_SESSION_LIMIT = 16_384
+PREVIEW_COUNTERS = ("files", "logical_bytes", "allocated_bytes", "retained", "skipped", "changed", "errors")
+
+
+@dataclass
+class PreviewProgress:
+    """Bounded logical progress portable to a different filesystem mount.
+
+    Only fully traversed sessions are credited; the current session and root
+    enumeration can be replayed without reusing mount-local cookies or counts.
+    """
+
+    report: Report
+    completed: set[bytes] = field(default_factory=set)
+    baseline: Report | None = None
+
+    @staticmethod
+    def key(name: str) -> bytes:
+        return hashlib.sha256(os.fsencode(name)).digest()
+
+    def begin(self, live: Report) -> None:
+        if len(self.completed) < PREVIEW_SESSION_LIMIT:
+            self.baseline = replace(live, samples=list(live.samples))
+
+    def finish(self, name: str, live: Report) -> None:
+        before = self.baseline
+        if before is None:
+            return
+        self.baseline = None
+        for key in PREVIEW_COUNTERS:
+            setattr(self.report, key, getattr(self.report, key) + getattr(live, key) - getattr(before, key))
+        self.report.samples.extend(live.samples[len(before.samples):])
+        del self.report.samples[5:]
+        self.completed.add(self.key(name))
+
+
 @contextmanager
 def _directory_entries(fd: int, cookie: int) -> Iterator[Iterator[tuple[str, int]]]:
     """Linux 64-bit directory cookies, qualified by live-scan tests.
@@ -785,6 +822,7 @@ def scan_window(
     max_entries: int = 512,
     budget_ns: int = 10_000_000,
     max_candidates: int = 32,
+    progress: PreviewProgress | None = None,
 ) -> list[Candidate]:
     """Caller holds a process-local shared lease; all resources close on return."""
     items: list[Candidate] = []
@@ -798,6 +836,12 @@ def scan_window(
             or (inspected > 0 and time.monotonic_ns() - started >= budget_ns)
         )
 
+    def finish_session() -> None:
+        if progress is not None:
+            assert cursor.session is not None
+            progress.finish(cursor.session, report)
+        cursor.session = None
+
     with Root(path) as root:
         identity = _identity(os.fstat(root.fd))
         if cursor.root_identity is not None and cursor.root_identity != identity:
@@ -809,7 +853,9 @@ def scan_window(
                     for name, cookie in entries:
                         inspected += 1
                         cursor.root_cookie = cookie
-                        if name not in (".", "..", LOCK, METADATA):
+                        if name not in (".", "..", LOCK, METADATA) and (
+                            progress is None or progress.key(name) not in progress.completed
+                        ):
                             try:
                                 component(name)
                                 st = os.stat(
@@ -819,6 +865,8 @@ def scan_window(
                                     cursor.session = name
                                     cursor.session_cookie = 0
                                     cursor.blobs_identity = None
+                                    if progress is not None:
+                                        progress.begin(report)
                                     break
                                 report.skipped += 1
                             except (ValueError, FileNotFoundError):
@@ -837,7 +885,7 @@ def scan_window(
                         and identity != cursor.blobs_identity
                     ):
                         report.changed += 1
-                        cursor.session = None
+                        finish_session()
                         continue
                     cursor.blobs_identity = identity
                     with _directory_entries(fd, cursor.session_cookie) as entries:
@@ -882,14 +930,14 @@ def scan_window(
                                     report.errors += 1
                             if full():
                                 return items
-                        cursor.session = None
+                        finish_session()
             except (FileNotFoundError, NotADirectoryError):
                 report.skipped += 1
-                cursor.session = None
+                finish_session()
             except OSError:
                 # ELOOP and unsafe directories are skipped, never followed.
                 report.errors += 1
-                cursor.session = None
+                finish_session()
     return items
 
 

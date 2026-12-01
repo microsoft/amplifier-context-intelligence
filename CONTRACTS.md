@@ -1,0 +1,59 @@
+# Context Intelligence Server contracts
+
+## RST-1 — Optional maintenance does not gate startup
+
+When the existing core startup requirements are satisfied, the HTTP lifespan
+must reach readiness without waiting for a retention checkpoint read, decode,
+rewrite, or scan. This must hold whether the checkpoint is missing, valid,
+blocked in I/O, or corrupt. `/status` must not wait for retention either. The
+prune API returns `503` until recovery succeeds; a recovery failure must not
+be treated as an absent job or permit a new apply.
+
+This does not weaken the server's existing ownership, identity, ingestion, or
+storage requirements. During graceful shutdown, do not start a final preview
+checkpoint just for shutdown or release ownership before admitted I/O settles.
+There is no wall-clock guarantee for a filesystem call already underway.
+
+**Acceptance:** In `tests/test_online_retention.py`,
+`test_server_starts_and_answers_while_preview_checkpoint_read_is_blocked` holds
+the reader open across lifespan entry and a real `/status` request through
+ASGI. It checks valid interrupted and corrupt snapshots, verifies the prune
+API stays closed while recovery is pending, and checks that a corrupt snapshot
+doesn't take down `/status`. The graceful shutdown regression checks that no
+extra checkpoint is written.
+
+## RET-1 — Preview recovery is bounded and cannot authorize deletion
+
+On a supported, persistent volume with one checkpoint writer per canonical
+blob root, a valid unconfirmed checkpoint resumes the same UUID, cutoff, and
+original scan deadline. Recovered `ready` state retains its original expiry.
+Neither recovery nor expiry authorizes deletion. Confirmed work is never
+resumed automatically. A preview is a live estimate: remount and crash
+recovery may replay work after the last committed checkpoint.
+
+Unconfirmed jobs use `current-preview.json`. Preview and cancellation never
+replace the previous release's v1 confirmed snapshot in `current-job.json`.
+Only acknowledged cancellation or a durable confirmation supersedes a ready
+preview. On recovery, same-ID confirmed state always takes precedence; a
+change to the confirmed file since preview admission also supersedes the
+preview. An older server that makes no durable change cannot be detected.
+A lone v2 checkpoint from the prerelease is validated before background
+recovery moves it out of the legacy slot.
+
+The service writes at most four checkpoint names per root: the committed
+preview and staging files are capped at 1 MiB each, and the committed
+confirmed and staging files at 64 KiB each. Staging records are never
+recovered. This bounds live logical checkpoint contents written by this
+version, not filesystem metadata, provider-held snapshots, or disk use by the
+rest of the server. The deadline assumes a correct clock across replicas.
+Checkpoint durability depends on atomic replacement and synchronization.
+
+**Acceptance:** Run the subprocess crash, remount, deadline, and snapshot
+checks in `tests/test_online_retention.py`. With the previous release commit
+present in the checkout's Git history, run
+`uv run pytest tests/integration/test_retention_rollback.py`. It starts an
+unconfirmed preview on the new build, stops it, and verifies release 6.13.0
+reaches `/status` on the same volume without removing or changing the checkpoint.
+Check the abstract crash/space and startup model with
+`lean tests/RetentionCheckpoint.lean` (Lean 4.8.0, no extra packages). The model
+does not prove Python, filesystem behavior, or an end-to-end restart time.

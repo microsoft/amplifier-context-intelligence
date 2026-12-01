@@ -46,6 +46,7 @@ from context_intelligence_server.identity_store import IdentityStore
 from context_intelligence_server.retention_service import (
     JobConflict,
     JobNotFound,
+    JobUnavailable,
     RetentionService,
 )
 
@@ -392,12 +393,18 @@ def _retention(request: Request) -> RetentionService:
     service = getattr(request.app.state, "retention_service", None)
     if service is None:
         raise HTTPException(503, "Online retention is not running")
+    try:
+        service.require_loaded()
+    except JobUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
     return service
 
 
 async def _prune_call(operation):
     try:
         return await operation
+    except JobUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
     except JobNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
     except JobConflict as exc:
