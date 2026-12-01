@@ -280,7 +280,8 @@ changes, scheduler auto-install, or ingestion stop/restart hooks. User-unit setu
 Azure setup: [explicit opt-in runbook](docs/azure-deployment.md#azure-scheduled-blob-retention--explicit-opt-in).
 Manual online retention does not depend on Azure scheduling. Verify filesystem
 and single-writer compatibility at deployment; do not make it a per-run operator
-task. Unattended Entra credential bootstrap is external.
+task. SMB `dir_mode`/`file_mode` set the permissions the API sees on `/data`;
+verify ownership and stable identity separately. Unattended Entra credential bootstrap is external.
 Tests: `uv run pytest tests/test_retention_scheduler.py tests/test_retention_client.py -q`.
 
 ### Blob migration and startup recovery invariants

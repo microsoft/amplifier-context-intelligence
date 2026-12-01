@@ -38,6 +38,7 @@ services:
       mount_path: /data
       size_gib: 2048
       tier: premium
+      mount_options: dir_mode=0700,file_mode=0600
 
     env:
       AMPLIFIER_CONTEXT_INTELLIGENCE_SERVER_AUTH_MODE: entra
