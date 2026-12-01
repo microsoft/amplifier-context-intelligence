@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from context_intelligence_server.registry import SessionWorker
 
 from context_intelligence_server.blob_processor import process_event_data
+from context_intelligence_server.blob_retention import UnsafeMetadataDirectory
 from context_intelligence_server.handlers.data_layer_1.default import DefaultHandler
 from context_intelligence_server.services import HookStateService
 from context_intelligence_server.utils import (
@@ -170,10 +171,9 @@ async def process_event(
        barrier per batch, and terminal-event (``session:end``) durability is
        handled there before the session closes.
 
-    All of the above is wrapped in a single ``try/except Exception`` block so
-    that handler errors are *logged with structured context* but **never
-    propagate** — the drain loop must continue regardless of per-event
-    failures.
+    Failures propagate to the drainer, which owns queue acknowledgement.
+    Unexpected exceptions are logged here; an unavailable expiry lookup is
+    logged by the drainer instead so its storage exception chain stays private.
     """
     session_id: str | None = data.get("session_id") if isinstance(data, dict) else None
     token = set_event_identity(event_identity)
@@ -212,6 +212,10 @@ async def process_event(
         if session_id and timestamp:
             await worker.services.touch_session(session_id, timestamp)
 
+    except UnsafeMetadataDirectory:
+        # The drainer owns sampled, sanitized expiry retry diagnostics. Logging
+        # here would expose the storage exception chain on every attempt.
+        raise
     except Exception:
         # Phase B2 (USER DECISION option a): a handler error in steps 2-6
         # (ensure_session_node, blob processing, the default handler that

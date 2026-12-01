@@ -7,6 +7,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from context_intelligence_server.blob_coordination import (
     Coordinator,
     coordinator_for,
     filesystem,
+    wait_filesystem,
 )
 from context_intelligence_server.blob_store import AsyncDiskBlobStore
 from context_intelligence_server.retention_client import ClientError, RetentionClient
@@ -452,20 +454,27 @@ def test_scan_cookie_survives_consumed_entry_deletion_and_directory_replacement(
     assert report.changed == previous + 1
 
 
-@pytest.mark.parametrize("fault", ["mode", "owner", "identity", "mkdir-denied"])
-async def test_refused_first_preview_does_not_poison_ingestion(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["mode", "owner", "identity", "mkdir-denied", "read-denied"])
+async def test_refused_first_preview_does_not_poison_ingestion(
+    tmp_path, monkeypatch, caplog, fault
+):
     from context_intelligence_server.blob_processor import process_event_data
 
     store = AsyncDiskBlobStore(tmp_path)
     service = await RetentionService.open(tmp_path)
     observed = []
+    forbidden_calls = []
+    expected_detail = {}
+    private_error = "fixture-private-error-" + "x" * 4096
     stat = os.stat
     mkdir = os.mkdir
+    caplog.set_level(logging.WARNING, logger=retention_service.__name__)
 
     def projected_mkdir(name, mode=0o777, *, dir_fd=None):
         if dir_fd is not None and mode == 0o700 and fault == "mkdir-denied":
             observed.append(name)
-            raise PermissionError(errno.EACCES, "fixture metadata creation denied", name)
+            expected_detail.update(reason="filesystem", errno=str(errno.EACCES))
+            raise PermissionError(errno.EACCES, private_error, name)
         mkdir(name, mode, dir_fd=dir_fd)
         if dir_fd is not None and mode == 0o700:
             observed.append(name)
@@ -474,37 +483,120 @@ async def test_refused_first_preview_does_not_poison_ingestion(tmp_path, monkeyp
 
     def projected_stat(name, *args, **kwargs):
         st = stat(name, *args, **kwargs)
-        if kwargs.get("dir_fd") is not None and name in observed and fault != "mode":
-            fields = list(st)
-            index = 4 if fault == "owner" else 1  # st_uid or st_ino
-            fields[index] += 1
-            return os.stat_result(fields)
+        if kwargs.get("dir_fd") is not None and name in observed:
+            if fault == "mode":
+                expected_detail.update(
+                    reason="permissions", forbidden_bits="0077",
+                    path_mode="0755", fd_mode="0755",
+                )
+            else:
+                fields = list(st)
+                index = 4 if fault == "owner" else 1  # st_uid or st_ino
+                fields[index] += 1
+                if fault == "owner":
+                    expected_detail.update(
+                        reason="owner", expected_uid=str(os.geteuid()),
+                        path_uid=str(fields[4]), fd_uid=str(st.st_uid),
+                    )
+                else:
+                    expected_detail.update(
+                        reason="identity", path_dev=str(st.st_dev),
+                        path_ino=str(fields[1]), fd_dev=str(st.st_dev),
+                        fd_ino=str(st.st_ino),
+                    )
+                return os.stat_result(fields)
         return st
+
+    def forbidden(*args, **kwargs):
+        forbidden_calls.append(True)
+        raise AssertionError("Refused first preview started maintenance work")
 
     try:
         with monkeypatch.context() as patch:
+            if fault == "read-denied":
+                def deny_checkpoint_read(ledger, name, limit):
+                    assert name == SNAPSHOT
+                    observed.append(name)
+                    expected_detail.update(reason="filesystem", errno=str(errno.EACCES))
+                    raise PermissionError(errno.EACCES, private_error, name)
+                patch.setattr(service, "_read_snapshot", deny_checkpoint_read)
             patch.setattr(os, "mkdir", projected_mkdir)
             patch.setattr(os, "stat", projected_stat)
+            patch.setattr(r, "scan_window", forbidden)
+            patch.setattr(r, "apply_batch", forbidden)
+            patch.setattr(r, "recovery_page", forbidden)
             app = FastAPI()
             app.state.retention_service = service
             app.include_router(router)
             app.dependency_overrides[require_admin] = lambda: None
+            base = "/admin/blobs/prune"
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                response = await client.post("/admin/blobs/prune", json={"older_than": "60d"})
-            assert response.status_code == 503
-            reason = ("Access denied to retention metadata" if fault == "mkdir-denied"
-                      else "private expiry metadata directory")
-            assert reason in response.text
+                response = await client.post(base, json={"older_than": "60d"})
+                assert response.status_code == 503
+                reason = (
+                    "Access denied to retention metadata" if fault.endswith("-denied")
+                    else "private expiry metadata directory"
+                )
+                assert reason in response.text
+                assert "id" not in response.json()
+                # A failed FIRST admission is not failed startup recovery. Neither
+                # GET nor /recover may submit I/O, create a UUID, or start a task.
+                with monkeypatch.context() as no_work:
+                    no_work.setattr(service, "_work", forbidden)
+                    no_work.setattr(retention_service.uuid, "uuid4", forbidden)
+                    missing = await client.get(base)
+                    assert missing.status_code == 404
+                    assert missing.json() == {
+                        "detail": "No matching current blob-prune job"
+                    }
+                    assert (await client.post(f"{base}/recover")).status_code == 409
+                    await asyncio.sleep(0)
+                assert service._recovery_task is None
             assert observed and service.job is None and service.task is None
+            assert not forbidden_calls
             assert not (tmp_path / r.METADATA).exists()
             event = {"raw": {"fixture": True}}
             await process_event_data(event, store, "session", "node")
             assert event["raw"] == {"$blob_ref": "ci-blob://session/node__raw"}
             assert await store.read(event["raw"]["$blob_ref"]) == {"fixture": True}
-        # Without the failed mount policy, first admission can be retried.
+        refusal_records = [
+            record for record in caplog.records
+            if record.name == retention_service.__name__
+        ]
+        # Without the failed mount policy, first admission can be retried; a
+        # successful admission must not produce another refusal diagnostic.
         assert await ready(service)
+        assert [
+            record for record in caplog.records
+            if record.name == retention_service.__name__
+        ] == refusal_records
+        assert len(refusal_records) == 1
+        record = refusal_records[0]
+        assert record.levelno == logging.WARNING
+        assert record.exc_info is None and record.exc_text is None
+        assert record.stack_info is None
+        diagnostic = record.getMessage()
+        # Reuse the guard's bounded reason/number vocabulary. Exact allowlisting
+        # excludes paths, random stage names, payloads and raw exception text.
+        expected = {
+            "operation": "admit_preview",
+            "step": "read_confirmed_checkpoint" if fault == "read-denied" else "write_initial_checkpoint",
+            **expected_detail,
+        }
+        assert expected_detail
+        tokens = diagnostic.split()
+        assert len(tokens) == len(expected) + 1
+        assert set(tokens) == {
+            "retention_preview_refused",
+            *(f"{key}={value}" for key, value in expected.items()),
+        }
+        assert len(diagnostic) < 384
+        for forbidden_text in (
+            str(tmp_path), r.METADATA, ".init-", "fixture", "Traceback", *observed,
+        ):
+            assert forbidden_text not in diagnostic
     finally:
         await service.close()
 
@@ -3462,6 +3554,9 @@ async def test_a_cancelled_waiting_mapped_write_creates_nothing(tmp_path):
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting
+        # Cancelling the caller signals the I/O thread, not its completion.
+        # Prove the waiter exits while the exclusive lease is still held.
+        await asyncio.wait_for(wait_filesystem(), timeout=2)
     finally:
         release.set()
         await holder

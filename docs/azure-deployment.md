@@ -730,6 +730,16 @@ with no job ID can still have left a directory on older builds. Rolling back
 the image does not roll back the share; even 6.13.0 checks it during startup.
 Use the server error, not the mere presence of a file, to choose the next step:
 
+- **First preview POST refused:** On 6.13.2, a `503` caused by a metadata guard
+  or access denial during admission logs `retention_preview_refused`. Its `step`
+  distinguishes reading the last confirmed checkpoint from writing the first
+  preview checkpoint. Look for the reported owner, permission bits, file
+  identity, or filesystem `errno`; don't infer which check failed from `503`
+  alone. Use authenticated `GET /admin/blobs/prune` to check current job state.
+  If that returns `404 No matching current blob-prune job`, there is no current
+  job to resume. **`/recover` retries an eligible startup read, not a refused
+  preview POST.** Keep retention paused; don't start another preview to test
+  the repair. Verify a new blob write and readback separately.
 - **`Blob root is busy`:** The advisory lock on `.ci-blob-retention.lock`
   conflicts with a live handle. The file normally remains after release. Have
   the operator identify the owning service, revision or maintenance process;
@@ -745,9 +755,11 @@ Use the server error, not the mere presence of a file, to choose the next step:
   escalate rather than adopting an empty directory. With 6.13.2, an event held
   because expiry could not be checked retries from its durable queue. This
   includes an unreadable, replaced or invalid ledger and SQLite read failures.
-  Once that same ledger is trustworthy again, no second event POST or restart
-  is needed. Monitor queue depth and free space: retries do not repair
-  corruption or create more capacity. Older builds may have committed `$blob_error`.
+  Look for `drain_batch_transient_retry` with `error=Expiry lookup unavailable`:
+  warnings are sampled, not a count of failed events. Once that same ledger
+  is trustworthy again, no second event POST or restart is needed. Monitor
+  queue depth and free space: retries do not repair corruption or create more
+  capacity. Older builds may have committed `$blob_error`.
 - **Only the retention checkpoint is unreadable:** If the expiry ledger can
   still be checked, ordinary blob writes can continue. If the admin status
   says `Online retention checkpoint could not be recovered`, startup recovery

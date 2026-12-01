@@ -50,6 +50,17 @@ class JobUnavailable(r.RetentionError):
     pass
 
 
+def _checkpoint_failure_reason(exc: Exception) -> str:
+    """Only fixed guard diagnostics or numeric errno; never log paths or causes."""
+    if isinstance(exc, r.UnsafeMetadataDirectory):
+        return exc.diagnostic
+    if isinstance(exc, OSError):
+        if type(exc.errno) is int:
+            return f"reason=filesystem errno={exc.errno}"
+        return "reason=filesystem"
+    return "reason=validation_or_recovery_failure"
+
+
 class RetentionService:
     """Async control plane; all filesystem work uses a dedicated single thread.
 
@@ -123,15 +134,9 @@ class RetentionService:
             self._read_retryable = operation == "read_checkpoint" and isinstance(
                 exc, (OSError, r.UnsafeMetadataDirectory)
             )
-            if isinstance(exc, OSError):
-                reason = f"reason=filesystem errno={exc.errno}"
-            elif isinstance(exc, r.UnsafeMetadataDirectory):
-                reason = exc.diagnostic
-            else:
-                reason = "reason=validation_or_recovery_failure"
             logger.error(
                 "Online retention checkpoint unavailable: operation=%s component=%s %s",
-                operation, component, reason,
+                operation, component, _checkpoint_failure_reason(exc),
             )
             return
         self._loaded = True
@@ -728,19 +733,25 @@ class RetentionService:
         progress = r.PreviewProgress(r.Report(report.root, report.cutoff_ns))
 
         def admit() -> None:
-            with r.Root(self.path) as root, self._metadata(root) as ledger:
-                current = self._read_snapshot(ledger, SNAPSHOT, SNAPSHOT_LIMIT)
-            self._confirmed_base = (
-                None if current is None else hashlib.sha256(current).hexdigest()
-            )
-            self._save_preview(job, report, cursor, progress)
+            step = "read_confirmed_checkpoint"
+            try:
+                with r.Root(self.path) as root, self._metadata(root) as ledger:
+                    current = self._read_snapshot(ledger, SNAPSHOT, SNAPSHOT_LIMIT)
+                self._confirmed_base = (
+                    None if current is None else hashlib.sha256(current).hexdigest()
+                )
+                step = "write_initial_checkpoint"
+                self._save_preview(job, report, cursor, progress)
+            except (r.UnsafeMetadataDirectory, PermissionError) as exc:
+                logger.warning(
+                    "retention_preview_refused operation=admit_preview step=%s %s",
+                    step, _checkpoint_failure_reason(exc),
+                )
+                if isinstance(exc, PermissionError):
+                    raise JobUnavailable("Access denied to retention metadata") from exc
+                raise JobUnavailable(str(exc)) from exc
 
-        try:
-            await self._work(admit, exclusive=True)
-        except r.UnsafeMetadataDirectory as exc:
-            raise JobUnavailable(str(exc)) from exc
-        except PermissionError as exc:
-            raise JobUnavailable("Access denied to retention metadata") from exc
+        await self._work(admit, exclusive=True)
         self.job, self.report, self._cursor = job, report, cursor
         self._progress = progress
         self._scan_deadline = self._deadline(job["preview_deadline_ns"])
