@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import logging
 import os
 import socket
 import sqlite3
@@ -574,6 +575,15 @@ async def test_expiry_lookup_failure_holds_then_drains_original_event(
     """RST-1: never acknowledge an offloaded field whose expiry is unknown."""
     from context_intelligence_server import blob_retention as r
     from context_intelligence_server import main, registry as registry_module
+    from context_intelligence_server.status import EventRingBuffer
+
+    # Capture ALL logging, not only the sampled retry warning: a lower layer
+    # must not emit the exception chain containing private storage diagnostics.
+    caplog.set_level(logging.DEBUG)
+    ring = EventRingBuffer(maxlen=100)
+    monkeypatch.setattr(registry_module, "ring_buffer", ring)
+    monkeypatch.setattr(registry_module, "_TRANSIENT_BACKOFF_BASE", 0)
+    monkeypatch.setattr(registry_module, "_TRANSIENT_BACKOFF_CAP", 0)
 
     blob_root = tmp_path / "blobs"
     expired_uri = "ci-blob://expired-fixture/old"
@@ -587,7 +597,7 @@ async def test_expiry_lookup_failure_holds_then_drains_original_event(
     original_inode = database.stat().st_ino
     unavailable = threading.Event()
     unavailable.set()
-    detail = "fixture-private-path-and-payload-" + "x" * 2048
+    detail = f"fixture-private-path-and-payload-{tmp_path}/private.sqlite3-" + "x" * 2048
     real_connect, real_scandir = sqlite3.connect, os.scandir
     replacements = []
 
@@ -628,17 +638,25 @@ async def test_expiry_lookup_failure_holds_then_drains_original_event(
         return real_scandir(fd)
 
     held = asyncio.Event()
+    repaired = asyncio.Event()
     record_retry = registry_module.SessionRegistry.record_write_retry
+    process_batch = registry_module.SessionRegistry._process_batch
 
     def on_retry(reg):
         record_retry(reg)
-        # Exceed the helper's poison delivery budget (3), not just one attempt.
-        if reg._write_retries_total >= 4:
+        # Cross two sampling boundaries, far beyond the poison budget (3).
+        if reg._write_retries_total >= 41:
             held.set()
+
+    async def gated_batch(reg, *args, **kwargs):
+        if held.is_set():
+            await repaired.wait()
+        return await process_batch(reg, *args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", connected)
     monkeypatch.setattr(os, "scandir", scanned)
     monkeypatch.setattr(registry_module.SessionRegistry, "record_write_retry", on_retry)
+    monkeypatch.setattr(registry_module.SessionRegistry, "_process_batch", gated_batch)
     session = "lookup-recovery-fixture"
     data = {"fixture": "original event"}
     task = asyncio.create_task(
@@ -657,20 +675,26 @@ async def test_expiry_lookup_failure_holds_then_drains_original_event(
         assert json.loads(queued.lines[0])["data"]["result"] == data
         assert not (blob_root / session / "blobs").exists()
         retries = [
-            record.getMessage()
+            record
             for record in caplog.records
             if "drain_batch_transient_retry" in record.getMessage()
         ]
-        assert retries and all("expiry" in message.lower() for message in retries)
+        assert [record.args[1] for record in retries] == [1, 20, 40]
+        assert all("expiry" in record.getMessage().lower() for record in retries)
+        # No traceback or private text from ANY logger, not just retry messages.
+        assert all(record.exc_info is None for record in caplog.records)
         assert all(
             "fixture-private-path-and-payload-" not in message
             and str(tmp_path) not in message
-            for message in retries
+            for message in (
+                caplog.text,
+                *(record.getMessage() for record in caplog.records),
+                *(record.error for record in ring.recent()),
+            )
         )
-        assert all(
-            record.exc_info is None
-            for record in caplog.records
-            if "drain_batch_transient_retry" in record.getMessage()
+        assert len([record for record in ring.recent() if record.result == "error"]) == 41
+        assert main.app.state.registry.pipeline_counters() == dict(
+            accepted_total=1, written_total=0, replayed_total=0, write_retries_total=41
         )
         assert not any(
             "blob_offload_failed" in record.getMessage() for record in caplog.records
@@ -681,23 +705,32 @@ async def test_expiry_lookup_failure_holds_then_drains_original_event(
         unavailable.clear()
         if fault in ("invalid-schema", "corrupt-ledger"):
             database.write_bytes(original)
+        repaired.set()
         run = await task
     finally:
         unavailable.clear()
+        repaired.set()
         for pending in (task, held_task):
             if not pending.done():
                 pending.cancel()
         await asyncio.gather(task, held_task, return_exceptions=True)
 
-    assert len(run.writes) >= 5
+    assert len(run.writes) == 42
     ref = json.loads(run.node["data"])["result"]
     assert set(ref) == {"$blob_ref"} and await run.store.read(ref["$blob_ref"]) == data
     assert not await qm.read_dead_letters(session)
+    assert await qm.pending_count(session) == 0
+    assert run.reg.pipeline_counters() == dict(
+        accepted_total=1, written_total=1, replayed_total=0, write_retries_total=41
+    )
     # Restoring lookup access cannot weaken an unrelated real tombstone.
     assert await run.store.write("expired-fixture", "old", data) == expired_uri
     assert not (blob_root / "expired-fixture").exists()
     with pytest.raises(r.BlobExpiredError):
         await run.store.read(expired_uri)
+    assert all(record.exc_info is None for record in caplog.records)
+    assert "fixture-private-path-and-payload-" not in caplog.text
+    assert str(tmp_path) not in caplog.text
 
 
 class TestSeparatorEventNameBlobBoundary:

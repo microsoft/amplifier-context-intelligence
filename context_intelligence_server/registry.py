@@ -61,6 +61,24 @@ _DRAIN_POLL_INTERVAL = 0.05  # deterministic retry cadence; not used while idle
 _TRANSIENT_BACKOFF_BASE = 0.05  # first retry delay; doubles per attempt
 _TRANSIENT_BACKOFF_CAP = 30.0  # ceiling, so a long outage polls calmly
 _TRANSIENT_LOG_EVERY = 20  # warn every Nth attempt, not every attempt
+_EXPIRY_RETRY_ERROR = "Expiry lookup unavailable"
+
+
+def _log_transient_retry(
+    session_id: str, attempt: int, delay: float, exc: BaseException
+) -> None:
+    """One sampled warning; expiry exception text and causes are not log data."""
+    if attempt == 1 or attempt % _TRANSIENT_LOG_EVERY == 0:
+        logger.warning(
+            "drain_batch_transient_retry session=%s attempt=%d "
+            "backoff=%.2fs error=%s; events are held in the "
+            "queue, NOT dead-lettered",
+            session_id,
+            attempt,
+            delay,
+            _EXPIRY_RETRY_ERROR if isinstance(exc, UnsafeMetadataDirectory) else exc,
+            extra={"session_id": session_id},
+        )
 
 
 def _is_transient_infra_error(exc: BaseException) -> bool:
@@ -545,11 +563,16 @@ class SessionRegistry:
             worker.last_event_time = time.time()
             worker.events_processed += 1
         except Exception as exc:
-            logger.exception(
-                "process_one_failed session=%s event=%s", worker.session_id, event
-            )
+            if isinstance(exc, UnsafeMetadataDirectory):
+                # Preserve error accounting without putting private storage
+                # exception text in /status. The drainer logs the sampled retry.
+                error = _EXPIRY_RETRY_ERROR
+            else:
+                logger.exception(
+                    "process_one_failed session=%s event=%s", worker.session_id, event
+                )
+                error = str(exc)
             result = "error"
-            error = str(exc)
             worker.error_count += 1
             raise  # Propagate so the drainer dead-letters this line
         finally:
@@ -880,20 +903,9 @@ class SessionRegistry:
                             else delay * 2,
                             _TRANSIENT_BACKOFF_CAP,
                         )
-                        if (
-                            transient_attempts == 1
-                            or transient_attempts % _TRANSIENT_LOG_EVERY == 0
-                        ):
-                            logger.warning(
-                                "drain_batch_transient_retry session=%s attempt=%d "
-                                "backoff=%.2fs error=%s; events are held in the "
-                                "queue, NOT dead-lettered",
-                                session_id,
-                                transient_attempts,
-                                delay,
-                                exc,
-                                extra={"session_id": session_id},
-                            )
+                        _log_transient_retry(
+                            session_id, transient_attempts, delay, exc
+                        )
                         await asyncio.sleep(delay)
                         continue
 
@@ -946,16 +958,21 @@ class SessionRegistry:
                                 else delay * 2,
                                 _TRANSIENT_BACKOFF_CAP,
                             )
-                            logger.warning(
-                                "drain_isolation_aborted_transient session=%s "
-                                "attempt=%d backoff=%.2fs error=%s; remaining "
-                                "records held in the queue, NOT dead-lettered",
-                                session_id,
-                                transient_attempts,
-                                delay,
-                                abort.__cause__,
-                                extra={"session_id": session_id},
-                            )
+                            if isinstance(abort.__cause__, UnsafeMetadataDirectory):
+                                _log_transient_retry(
+                                    session_id, transient_attempts, delay, abort.__cause__
+                                )
+                            else:
+                                logger.warning(
+                                    "drain_isolation_aborted_transient session=%s "
+                                    "attempt=%d backoff=%.2fs error=%s; remaining "
+                                    "records held in the queue, NOT dead-lettered",
+                                    session_id,
+                                    transient_attempts,
+                                    delay,
+                                    abort.__cause__,
+                                    extra={"session_id": session_id},
+                                )
                             await asyncio.sleep(delay)
                             continue
                         if terminal_seen:
@@ -1171,7 +1188,11 @@ class SessionRegistry:
                     # nothing dead-lettered and nothing committed for this
                     # record; the drain loop retries it.
                     worker.services.graph.discard_buffer()
-                    raise _TransientInfraFailure(str(exc)) from exc
+                    raise _TransientInfraFailure(
+                        _EXPIRY_RETRY_ERROR
+                        if isinstance(exc, UnsafeMetadataDirectory)
+                        else str(exc)
+                    ) from exc
                 await qm.dead_letter(session_id, rec.raw, str(exc))  # no re-framing
                 quarantined = True
                 logger.warning(
@@ -1200,11 +1221,14 @@ class SessionRegistry:
     async def _drain_to_eof(self, worker: SessionWorker, handlers: Any) -> bool:
         """Drain every remaining record for this session up to EOF.
 
-        Returns True when fully drained. Returns False when a tail flush
-        failed -- nothing was committed, and the caller must not finalize.
+        Retry an unavailable expiry dependency in this worker until restored.
+        Returns True when fully drained. Returns False on other tail failures --
+        nothing was committed, and the caller must not finalize.
         """
         qm = self.queue_manager
         session_id = worker.session_id
+        transient_attempts = 0
+        delay = 0.0
         while True:
             tail = await qm.read_batch(session_id, max_items=self.drain_batch_size)
             if not tail.records:
@@ -1218,9 +1242,23 @@ class SessionRegistry:
                 # deregister it for a fresh recovery worker.
                 assert failure.__cause__ is not None
                 raise failure.__cause__ from None
+            except UnsafeMetadataDirectory as exc:
+                # Expiry is a dependency, not an orphan-worthy payload failure.
+                # Retain the durable tail and retry without a new event or worker.
+                transient_attempts += 1
+                self.record_write_retry()
+                delay = min(
+                    _TRANSIENT_BACKOFF_BASE if transient_attempts == 1 else delay * 2,
+                    _TRANSIENT_BACKOFF_CAP,
+                )
+                _log_transient_retry(session_id, transient_attempts, delay, exc)
+                await asyncio.sleep(delay)
+                continue
             except Exception:
                 logger.exception("finalize_tail_flush_failed session=%s", session_id)
                 return False  # NOT finalized: keep worker alive, tail uncommitted
+            transient_attempts = 0
+            delay = 0.0
             self.record_written(len(tail.records))
             await self._post_commit(worker, tail.records)
             logger.debug(

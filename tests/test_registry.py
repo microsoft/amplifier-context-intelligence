@@ -3132,6 +3132,298 @@ class TestTransientInfraFailuresAreNeverDeadLettered:
             "failed to obtain a connection from the pool within 30.0s (timeout)"
         )
 
+    @pytest.mark.parametrize(
+        "error_type",
+        [
+            registry_module.UnsafeMetadataDirectory,
+            RuntimeError,
+            OSError,
+            sqlite3.OperationalError,
+        ],
+    )
+    async def test_dispatch_logging_only_sanitizes_classified_expiry(
+        self, monkeypatch, caplog, error_type
+    ):
+        """Keep unexpected exception context; never stringify the expiry marker."""
+        from context_intelligence_server.pipeline import setup_handlers
+        from context_intelligence_server.status import EventRingBuffer
+
+        detail = "synthetic-private-storage-text-/private/fixture.sqlite3"
+        if error_type is registry_module.UnsafeMetadataDirectory:
+
+            class NoStringExpiry(registry_module.UnsafeMetadataDirectory):
+                def __str__(self):
+                    raise AssertionError("classified expiry must not be stringified")
+
+            exc = NoStringExpiry(detail)
+        else:
+            exc = error_type(detail)
+        root = RuntimeError("synthetic-private-root-cause")
+
+        async def fail(*args, **kwargs):
+            raise exc from root
+
+        worker = SessionWorker(
+            "logging-fixture", "/ws", HookStateService(workspace="/ws")
+        )
+        monkeypatch.setattr(worker.services, "ensure_session_node", fail)
+        ring = EventRingBuffer()
+        monkeypatch.setattr(registry_module, "ring_buffer", ring)
+        reg = SessionRegistry()
+        caplog.set_level(logging.DEBUG)
+        with pytest.raises(error_type) as caught:
+            await reg._process_one(
+                worker,
+                "tool:post",
+                {"session_id": worker.session_id},
+                setup_handlers(worker.services),
+            )
+        assert caught.value is exc and caught.value.__cause__ is root
+        assert worker.error_count == 1 and worker.events_processed == 0
+        assert ring.recent()[0].result == "error"
+        if error_type is registry_module.UnsafeMetadataDirectory:
+            assert caplog.records == []
+            assert "expiry" in ring.recent()[0].error.lower()
+            assert detail not in ring.recent()[0].error
+        else:
+            assert len(caplog.records) == 2
+            assert all(
+                record.exc_info and record.exc_info[1] is exc
+                for record in caplog.records
+            )
+            assert detail in caplog.text and str(root) in caplog.text
+            assert ring.recent()[0].error == str(exc)
+
+    @pytest.mark.parametrize("start_in_isolation", [False, True])
+    async def test_classified_expiry_retry_sampling_and_isolation(
+        self, reg_qm, monkeypatch, caplog, start_in_isolation
+    ):
+        """A raw marker/cause must not leak through either retry warning path."""
+        from context_intelligence_server.status import EventRingBuffer
+
+        reg, qm = reg_qm
+        sid = "expiry-isolation-fixture"
+        worker = SessionWorker(sid, "/ws", HookStateService(workspace="/ws"))
+        ring = EventRingBuffer(maxlen=100)
+        monkeypatch.setattr(registry_module, "ring_buffer", ring)
+        monkeypatch.setattr(registry_module, "_TRANSIENT_BACKOFF_BASE", 0)
+        monkeypatch.setattr(registry_module, "_TRANSIENT_BACKOFF_CAP", 0)
+        reg._max_delivery_attempts = 1
+        reg._register_for_test(worker)
+        if start_in_isolation:
+            monkeypatch.setattr(
+                worker.services.graph,
+                "flush",
+                AsyncMock(side_effect=[RuntimeError("force isolation"), None]),
+            )
+            monkeypatch.setattr(worker.services.graph, "close", AsyncMock())
+
+        detail = "synthetic-private-expiry-text-/private/fixture.sqlite3"
+        root_detail = "synthetic-private-sqlite-cause"
+        held, repaired, committed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        failures = 0
+        dispatches = 0
+
+        async def ensure(*args, **kwargs):
+            nonlocal failures, dispatches
+            dispatches += 1
+            if start_in_isolation and dispatches == 1:
+                return  # Fail the flush, then meet the expiry outage in isolation.
+            if failures == 41:
+                await repaired.wait()
+                return
+            failures += 1
+            if failures == 41:
+                held.set()
+            try:
+                raise sqlite3.OperationalError(root_detail)
+            except sqlite3.OperationalError as cause:
+                raise registry_module.UnsafeMetadataDirectory(detail) from cause
+
+        monkeypatch.setattr(worker.services, "ensure_session_node", ensure)
+        monkeypatch.setattr(qm, "commit", AsyncMock(wraps=qm.commit))
+        monkeypatch.setattr(qm, "dead_letter", AsyncMock(wraps=qm.dead_letter))
+        reg.on_batch_written = lambda *_: committed.set()
+        await qm.append(
+            sid,
+            _line(
+                "tool:post", "/ws",
+                {"session_id": sid, "timestamp": "2026-01-01T00:00:00Z"},
+            ),
+        )
+        reg.record_accepted()
+        caplog.set_level(logging.DEBUG)
+        task = asyncio.create_task(reg.drain_worker(worker, flush_timeout=60))
+        try:
+            await asyncio.wait_for(held.wait(), 5)
+            assert await qm.pending_count(sid) == 1
+            qm.commit.assert_not_awaited()
+            qm.dead_letter.assert_not_awaited()
+            retries = [
+                record for record in caplog.records
+                if "drain_batch_transient_retry" in record.getMessage()
+            ]
+            assert [record.args[1] for record in retries] == [1, 20, 40]
+            assert all(record.exc_info is None for record in retries)
+            assert detail not in caplog.text and root_detail not in caplog.text
+            assert all(detail not in record.error for record in ring.recent())
+            assert all(
+                "expiry" in record.error.lower()
+                for record in ring.recent()
+                if record.result == "error"
+            )
+            # Only the deliberate, unrelated flush failure keeps its traceback.
+            tracebacks = [record for record in caplog.records if record.exc_info]
+            assert len(tracebacks) == int(start_in_isolation)
+            if start_in_isolation:
+                assert str(tracebacks[0].exc_info[1]) == "force isolation"
+            assert worker.error_count == 41
+            assert reg.pipeline_counters()["written_total"] == 0
+            repaired.set()
+            await asyncio.wait_for(committed.wait(), 5)
+        finally:
+            repaired.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        qm.commit.assert_awaited_once()
+        qm.dead_letter.assert_not_awaited()
+        assert await qm.pending_count(sid) == 0
+        assert reg.pipeline_counters() == dict(
+            accepted_total=1, written_total=1, replayed_total=0, write_retries_total=41
+        )
+        assert detail not in caplog.text and root_detail not in caplog.text
+
+    @pytest.mark.parametrize("tail_site", ["initial", "late"])
+    @pytest.mark.parametrize("outcome", ["repair", "cancel"])
+    async def test_terminal_tail_expiry_retry(
+        self, reg_qm, monkeypatch, caplog, tail_site, outcome
+    ):
+        """Hold both finalizer tails through a long outage; repair needs no new event."""
+        reg, qm = reg_qm
+        sid = "expiry-tail-fixture"
+        graph = SimpleNamespace(flush=AsyncMock(), close=AsyncMock())
+        worker = SessionWorker(sid, "/ws", SimpleNamespace(graph=graph))
+        reg._register_for_test(worker)
+        reg.drain_batch_size = 1
+        monkeypatch.setattr(registry_module, "setup_handlers", lambda _: {})
+        monkeypatch.setattr(qm, "commit", AsyncMock(wraps=qm.commit))
+        monkeypatch.setattr(qm, "dead_letter", AsyncMock(wraps=qm.dead_letter))
+        first_event = "session:end" if tail_site == "initial" else "tool:pre"
+        failures_left = {first_event: 1101, "tool:post": 1}
+        terminal_dispatches = 0
+        detail = "synthetic-private-expiry-/private/tail.sqlite3"
+        root_detail = "synthetic-private-tail-cause"
+
+        async def dispatch(_worker, event, *_args, **_kwargs):
+            nonlocal terminal_dispatches
+            if event == "session:end":
+                terminal_dispatches += 1
+                if terminal_dispatches == 1 or tail_site == "late":
+                    return  # Enter the real finalizer before the outage begins.
+            if failures_left[event]:
+                failures_left[event] -= 1
+                raise registry_module.UnsafeMetadataDirectory(detail) from (
+                    sqlite3.OperationalError(root_detail)
+                )
+
+        monkeypatch.setattr(registry_module, "process_event", dispatch)
+        real_delete = qm.delete_drained
+        delete_calls = 0
+
+        async def delete_drained(key):
+            nonlocal delete_calls
+            delete_calls += 1
+            if tail_site == "late" and delete_calls == 1:
+                # Simulate an append winning the drain/delete race, not repair traffic.
+                for event in ("tool:pre", "tool:post"):
+                    await qm.append(key, _line(event, "/ws", {"session_id": key}))
+                    reg.record_accepted()
+            return await real_delete(key)
+
+        monkeypatch.setattr(qm, "delete_drained", delete_drained)
+        await qm.append(sid, _line("session:end", "/ws", {"session_id": sid}))
+        reg.record_accepted()
+        if tail_site == "initial":
+            await qm.append(sid, _line("tool:post", "/ws", {"session_id": sid}))
+            reg.record_accepted()
+
+        held, repaired = asyncio.Event(), asyncio.Event()
+        delays = []
+        real_sleep = asyncio.sleep
+
+        async def backoff(delay):
+            delays.append(delay)
+            if len(delays) == 1101:
+                held.set()
+                await repaired.wait()
+            else:
+                await real_sleep(0)
+
+        monkeypatch.setattr(registry_module.asyncio, "sleep", backoff)
+        caplog.set_level(logging.DEBUG)
+        reg.start_drain(worker)
+        task = worker.task
+        waiter = asyncio.create_task(held.wait())
+        try:
+            await asyncio.wait_for(
+                asyncio.wait((task, waiter), return_when=asyncio.FIRST_COMPLETED), 5
+            )
+            assert held.is_set(), "expiry tail became an orphan instead of retrying"
+            assert not task.done() and reg.orphaned_sessions() == []
+            assert not worker.store_closed
+            graph.close.assert_not_awaited()
+            qm.dead_letter.assert_not_awaited()
+            assert qm.commit.await_count == (1 if tail_site == "initial" else 2)
+            fresh = QueueManager(qm._dir)
+            assert await fresh.pending_count(sid) == 2
+            assert reg.pipeline_counters()["write_retries_total"] == 1101
+            retries = [
+                r for r in caplog.records
+                if "drain_batch_transient_retry" in r.getMessage()
+            ]
+            sampled = [1, *range(20, 1102, 20)]
+            assert [r.args[1] for r in retries] == sampled
+            assert all(r.args[3] == "Expiry lookup unavailable" for r in retries)
+            early = [min(0.05 * 2**i, 30.0) for i in range(64)]
+            assert delays[:64] == early
+            assert delays[64:] == [30.0] * (1101 - 64)
+            if outcome == "cancel":
+                task.cancel()
+            else:
+                repaired.set()
+            await asyncio.wait_for(asyncio.shield(task), 5)
+            assert worker.store_closed and reg.active_count() == 0
+            graph.close.assert_awaited_once()
+            qm.dead_letter.assert_not_awaited()
+            assert await QueueManager(qm._dir).pending_count(sid) == (
+                2 if outcome == "cancel" else 0
+            )
+            assert await fresh.read_dead_letters(sid) == []
+            if outcome == "repair":
+                assert not qm._log_path(sid).exists()
+                assert len(reg.completed_sessions()) == 1
+                assert reg.pipeline_counters()["written_total"] == (
+                    2 if tail_site == "initial" else 3
+                )
+                assert reg.pipeline_counters()["write_retries_total"] == 1102
+                # A successful batch resets both backoff and warning sampling.
+                assert delays[-1] == 0.05
+                retries = [
+                    r for r in caplog.records
+                    if "drain_batch_transient_retry" in r.getMessage()
+                ]
+                assert [r.args[1] for r in retries] == [*sampled, 1]
+            assert detail not in caplog.text and root_detail not in caplog.text
+            assert all(r.exc_info is None for r in caplog.records)
+            assert "finalize_orphan" not in caplog.text
+        finally:
+            waiter.cancel()
+            if not task.done():
+                task.cancel()
+            await asyncio.wait_for(
+                asyncio.gather(task, waiter, return_exceptions=True), 5
+            )
+
     @pytest.mark.parametrize("start_in_isolation", [False, True])
     @pytest.mark.parametrize(
         ("base", "cap"),
