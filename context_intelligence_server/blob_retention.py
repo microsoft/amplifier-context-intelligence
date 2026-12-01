@@ -66,6 +66,10 @@ class RetentionError(RuntimeError):
     """An unsafe namespace, unavailable lock, or invalid ledger."""
 
 
+class UnsafeMetadataDirectory(RetentionError):
+    """Expiry cannot be trusted. This is a storage fault, not a bad event."""
+
+
 class BlobExpiredError(FileNotFoundError):
     """The physical payload is absent and its URI has an expiry record."""
 
@@ -366,6 +370,71 @@ def preview(path: Path | str, cutoff_ns: int) -> Report:
         return _preview_root(root, cutoff_ns)
 
 
+def _check_private_dir(root: Root, name: str, fd: int) -> None:
+    root.check()
+    st = os.stat(name, dir_fd=root.fd, follow_symlinks=False)
+    pinned = os.fstat(fd)
+    if _identity(st) != _identity(pinned):
+        reason = "path/descriptor identity mismatch"
+    elif st.st_uid != os.geteuid() or pinned.st_uid != os.geteuid():
+        reason = "owner differs from service uid"
+    elif (st.st_mode | pinned.st_mode) & 0o077:
+        reason = "group/other permission bits set"
+    else:
+        return
+    raise UnsafeMetadataDirectory(
+        f"Unsafe or replaced private expiry metadata directory: {reason}"
+    )
+
+
+def _ensure_metadata(root: Root) -> bool:
+    """First publisher only, under the maintenance writer's exclusion.
+
+    mkdir(0700) is a request, not evidence of private storage. Never expose
+    an unvalidated directory at the name consulted by every blob write.
+    The staging directory contains no checkpoint, SQLite file or user data.
+    """
+    try:
+        os.stat(METADATA, dir_fd=root.fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        return False  # caller opens and validates; never replace existing state
+
+    stage = f"{METADATA}.init-{uuid.uuid4().hex}"
+    os.mkdir(stage, 0o700, dir_fd=root.fd)
+    fd = os.open(stage, _DIR, dir_fd=root.fd)
+    try:
+        _check_private_dir(root, stage, fd)
+        with os.scandir(fd) as entries:
+            if next(entries, None) is not None:
+                raise RetentionError("New expiry metadata directory is not empty")
+        # This is POSIX rename under the single-publisher contract, not a
+        # no-replace primitive for uncoordinated competing publishers.
+        try:
+            os.stat(METADATA, dir_fd=root.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            _check_private_dir(root, stage, fd)
+            os.rename(stage, METADATA, src_dir_fd=root.fd, dst_dir_fd=root.fd)
+        else:
+            raise RetentionError("Expiry metadata appeared during initialization")
+        _check_private_dir(root, METADATA, fd)
+        return True
+    finally:
+        try:
+            # A crash may leave an empty scratch directory. Never adopt it,
+            # recurse into it or clean up a pre-existing/replaced directory.
+            try:
+                st = os.stat(stage, dir_fd=root.fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if _identity(st) == _identity(os.fstat(fd)):
+                    os.rmdir(stage, dir_fd=root.fd)
+        finally:
+            os.close(fd)
+
+
 class Ledger:
     """Bounded SQLite tombstones; existing readers never create or migrate."""
 
@@ -376,20 +445,13 @@ class Ledger:
         self.db: sqlite3.Connection | None = None
 
     def _check(self) -> None:
-        self.root.check()
         assert self.fd is not None
-        st = os.stat(METADATA, dir_fd=self.root.fd, follow_symlinks=False)
-        if (
-            _identity(st) != _identity(os.fstat(self.fd))
-            or st.st_uid != os.geteuid()
-            or st.st_mode & 0o077
-        ):
-            raise RetentionError("Unsafe or replaced private expiry metadata directory")
+        _check_private_dir(self.root, METADATA, self.fd)
         with os.scandir(self.fd) as entries:
             for entry in entries:
                 st = os.stat(entry.name, dir_fd=self.fd, follow_symlinks=False)
                 if not _regular(st) or st.st_uid != os.geteuid():
-                    raise RetentionError("Unsafe entry in expiry metadata")
+                    raise UnsafeMetadataDirectory("Unsafe entry in expiry metadata")
         if self.db is not None:
             st = os.stat(DATABASE, dir_fd=self.fd, follow_symlinks=False)
             if _identity(st) != self.db_identity:
@@ -453,11 +515,7 @@ class Ledger:
     def __enter__(self) -> Self:
         try:
             if self.writable:
-                try:
-                    os.mkdir(METADATA, 0o700, dir_fd=self.root.fd)
-                    os.fsync(self.root.fd)
-                except FileExistsError:
-                    pass
+                _ensure_metadata(self.root)
             try:
                 self.fd = os.open(METADATA, _DIR, dir_fd=self.root.fd)
             except FileNotFoundError:
@@ -472,6 +530,8 @@ class Ledger:
             except FileNotFoundError:
                 if not self.writable:
                     return self
+                # Also retry after a crash between first publication and sync.
+                os.fsync(self.root.fd)
                 self._initialize()
                 fd = os.open(
                     DATABASE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.fd

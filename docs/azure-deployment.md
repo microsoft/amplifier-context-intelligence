@@ -680,6 +680,34 @@ This is an application compatibility check, not a procedure for operators to
 retest Azure Files durability before each run. A successful mount or preview
 alone does not establish compatibility for deletion.
 
+**Before the first preview on a shared mount:** the API must see a persistent,
+service-owned `.ci-blob-retention` directory with no group/other permission
+bits, private service-owned checkpoint files, and stable identity between a
+no-follow path lookup and the open descriptor. Requesting `0700`/`0600` at
+creation does not establish what an SMB client or another principal sees.
+The Amplifier Online v2 deploy skill's `references/manifest.md` documents only
+`mount_path`, `size_gib`, and `tier` for `services.api.volume` (Azure Files
+SMB). None selects ownership, permissions, or inode behavior. Do not add
+undocumented keys. Ask the platform owner for an enforced private namespace
+for the service UID on the **same persistent state**, including stable
+path/descriptor identity and required locking, rename and synchronization
+support. Verify on disposable equivalent storage, with one nonoverlapping
+writer. Keep manual and scheduled retention paused until then.
+
+**If a preview was refused:** no returned UUID is not proof that the volume
+is unchanged. Older builds could leave the directory behind before saving a
+checkpoint; even 6.13.0 checks it during startup. Rolling back the image does
+not roll back the share. Preserve the directory, ledger, journals and lock;
+do not reset metadata, loosen permissions or redirect blobs to ephemeral disk.
+An existing unsafe directory must fail closed even if it appears empty.
+With the guarded writer, affected events stay queued for a later attempt;
+monitor queue depth and capacity while the storage owner restores the required
+view. Verify a **new** ordinary blob reference resolves and its event drains.
+HTTP readiness alone does not establish successful offload. Fields previously
+committed as `$blob_error` have no per-field retry: recovery of new writes does
+not backfill those fields. Historical repair requires a separately authorized,
+retained original source.
+
 Before enabling an unattended job, resolve the provisioning and credential
 prerequisites below. If the deployed server's storage or writer configuration
 cannot support online apply, leave unattended deletion disabled.

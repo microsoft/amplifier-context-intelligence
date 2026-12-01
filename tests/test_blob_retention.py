@@ -303,9 +303,11 @@ def synced(fd):
     elif (root / r.METADATA / r.DATABASE).exists():
         crash("directory_synced")
 def renamed(*args, **kwargs):
-    crash("before_publish")
+    if args[1] == r.DATABASE:
+        crash("before_publish")
     real_rename(*args, **kwargs)
-    crash("after_publish")
+    if args[1] == r.DATABASE:
+        crash("after_publish")
 os.open, r.sqlite3.connect = opened, connected
 os.fsync, os.rename = synced, renamed
 r.apply(root, {CUTOFF}, lambda _: True)

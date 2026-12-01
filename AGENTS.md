@@ -289,6 +289,11 @@ Tests: `uv run pytest tests/test_retention_scheduler.py tests/test_retention_cli
   as a release gate: keep retention checkpoint I/O and scanning off the HTTP
   startup path, fail closed on the prune API while it recovers, and do not
   add a shutdown-only preview write. Retain the blocked-reader regression.
+- Never publish an unchecked private expiry directory: ordinary blob writes
+  consult it even if no preview UUID was saved. Leave existing state untouched;
+  an unsafe expiry-directory error is a retryable storage fault, not a field
+  to acknowledge as `$blob_error`. Retain the disposable rollback and
+  admission-to-drain regressions in `tests/integration/`.
 - Parse blob URI paths as components without URL-decoding literal `%`, `?`, or `#`; retain structural, unsafe-component, metadata, and symlink guards.
 - A receipt `working_dir` scrub alone is not grounds for unsafe quarantine; refresh its digest and rebuild against the current DB. Legacy/v1 origin matching uses canonical source handle, ordinal, and line SHA without rewriting the old spool.
 - Both receipt DB rebuild paths preserve the existing ordinary file mode before payload copy; do not impose a fresh-DB mode policy or UID-folder rule.
