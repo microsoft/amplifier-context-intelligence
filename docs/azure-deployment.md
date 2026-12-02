@@ -667,18 +667,18 @@ policy, or obtain/refresh Azure credentials. The setup below consists of
 **operator actions requiring approval**, not actions performed by deployment or
 by reading this guide.
 
-For a **manual preview or apply**, use the [online operator procedure](service-setup.md#online-keep-ingestion-available). The storage and single-writer prerequisites below apply to both manual and scheduled requests. A manual request does not require a scheduled job or a job identity.
+For a **manual preview or apply**, use the [online operator procedure](service-setup.md#online-keep-ingestion-available).
+Manual and scheduled requests use the same server API and persistent blob root;
+a manual request does not require a scheduled job or job identity.
 
-### 1. Check the server deployment prerequisites
+### 1. Check the server storage prerequisites
 
-Confirm that a single retention-capable API worker owns the blob root. The job
-calls that API; it must not mount the share or run its own filesystem writer.
-Follow the [service guide's coordination boundary](service-setup.md#online-keep-ingestion-available)
-for the server's filesystem and writer requirements. The deployment owner should
-verify that the deployed mount supports those operations before enabling apply.
-This is an application compatibility check, not a procedure for operators to
-retest Azure Files durability before each run. A successful mount or preview
-alone does not establish compatibility for deletion.
+Pruning uses the existing API; leave ingestion running. This deployment uses
+one API instance for the blob root, a deployment setting rather than a per-run
+check. The scheduled command only calls the API; it does not mount the share or
+write retention files. The storage/platform owner verifies the persistent mount
+before first apply and after storage changes. A successful blob write or preview
+alone does not prove deletion compatibility.
 
 #### Why ingestion can write blobs but retention can refuse the same share
 
@@ -711,8 +711,7 @@ check nor that an apply is safe.
 2. A no-follow lookup of the directory and the open descriptor must identify
    the same object (`st_dev`, `st_ino`). The mount must support advisory locks,
    atomic rename/replace, file **and directory** `fsync`, and SQLite locking
-   and rollback-journal durability. Preserve the ledger across remounts and
-   allow only one writer, including during revision handoff.
+   and rollback-journal durability. Preserve the ledger across remounts.
 
 In `amplifier-online.yaml`, `services.api.volume.mount_options` sets
 `dir_mode=0700,file_mode=0600` for the entire `/data` SMB mount. These options
@@ -724,8 +723,8 @@ and reads back before resuming pruning; quiet logs alone do not prove a write.
 
 #### Recovering from a busy lock or inaccessible retention metadata
 
-Pause new retention requests and keep one writer. Do **not** delete, rename or
-recreate the lock, metadata directory, ledger or journals. A refused preview
+Pause new retention requests. Do **not** delete, rename or recreate the lock,
+metadata directory, ledger or journals. A refused preview
 with no job ID can still have left a directory on older builds. Rolling back
 the image does not roll back the share; even 6.13.0 checks it during startup.
 Use the server error, not the mere presence of a file, to choose the next step:
@@ -740,13 +739,12 @@ Use the server error, not the mere presence of a file, to choose the next step:
   job to resume. **`/recover` retries an eligible startup read, not a refused
   preview POST.** Keep retention paused; don't start another preview to test
   the repair. Verify a new blob write and readback separately.
-- **`Blob root is busy`:** The advisory lock on `.ci-blob-retention.lock`
-  conflicts with a live handle. The file normally remains after release. Have
-  the operator identify the owning service, revision or maintenance process;
-  let it finish or stop it gracefully in an authorized handoff. Closing the
-  last owning handle releases the lock. If all known owners have exited but
-  SMB still reports a conflict, ask the storage owner to diagnose the handle.
-  Unlinking the lock could allow two writers using different file identities.
+- **`Blob root is busy`:** `.ci-blob-retention.lock` has a conflicting live
+  handle; the lock file normally remains after release. Let the current server
+  operation finish, or stop the server gracefully if necessary. If the server is
+  stopped but SMB still reports a conflict, ask the storage owner to diagnose it.
+  Do not unlink the lock while a process may hold it: removing its path does not
+  release the open handle and can create a second lock identity.
 - **`Unsafe or replaced private expiry metadata directory` or access denied:**
   This is not evidence of a lock holder. Have the storage owner check the
   effective UID, mode, path/descriptor identity and access **as seen from the
