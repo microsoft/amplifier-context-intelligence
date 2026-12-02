@@ -85,8 +85,8 @@ capped at 1 MiB, plus at most one equally bounded temporary file for atomic
 replacement. This bounds live checkpoint contents, not provider snapshots or
 other disk usage. The preview stops submitting scan windows after 96 hours
 from creation, including downtime. Restart does not change the saved deadline
-or original 15-minute approval window; enforcement across replicas assumes
-a correct clock. Graceful shutdown does not add a final preview write. Already
+or original 15-minute approval window; enforcement after restart assumes a
+correct clock. Graceful shutdown does not add a final preview write. Already
 submitted filesystem work can still delay shutdown. A `404` is **not** proof
 of completion: the UUID is not current on that server. Verify the endpoint,
 server version and state volume before starting a replacement.
@@ -106,46 +106,34 @@ with `{"older_than":"30d"}`, `GET /admin/blobs/prune[/{uuid}]`,
 `POST /admin/blobs/prune/{uuid}/cancel`. HTTP cannot choose roots or cutoffs.
 Busy/stale starts return `409`; unknown current ids return `404`.
 
-**Coordination boundary:** online mode requires the single server worker and a
-64-bit Linux local filesystem with working Linux directory cookies, POSIX flock,
-atomic rename/unlink, directory fsync, and SQLite durability. Reopened directory
-cookies are not portable to macOS; use offline pruning there. Live scans may
-omit/revisit entries changed concurrently; they are estimates, not snapshot
-completeness guarantees. No filesystem descriptor/lease spans an async yield.
+**Online pruning:** use the server API; ingestion remains available while the
+server coordinates maintenance with its blob operations in bounded batches.
+Slow filesystem calls or `fsync` can still briefly delay blob writes. Online mode
+requires 64-bit Linux and a mounted filesystem that supports directory cookies,
+POSIX advisory locks, atomic rename/unlink, directory `fsync`, and SQLite
+rollback-journal durability. These are deployment compatibility requirements,
+not checks operators need to repeat before each run. Live scans may omit or
+revisit entries changed concurrently, so preview counts are estimates rather
+than a snapshot guarantee. Reopened directory cookies are not portable to macOS;
+use offline pruning there.
 
-All BlobStore instances in the **server process**, including HTTP-created stores
-and canonical aliases, use FIFO shared cohorts/exclusive batches. Ordinary
-read/write/list/size/dump take shared leases. Whole-session filesystem deletion
-takes an exclusive lease only after graph/queue work; no graph/queue lock is held
-by pruning. Maintenance has its own single-thread executor, not the ordinary
-filesystem pool. Scan windows inspect at most 512 entries with a cooperative
-10 ms target. Apply uses at most 32 candidates per batch and yields at least
-50 ms between batches. A slow filesystem call/fsync can exceed these targets.
-Recovery pages seek by URI primary key, inspect at most 512 rows including
-nonpending rows, and filter in memory; the eight-column ledger is not migrated,
-reindexed, loaded in full, or switched to WAL.
+Do not run the offline prune command against the blob root while the server is
+running. The server holds a shared root lock; offline pruning requires the
+exclusive lock and should refuse until the server has stopped.
 
-This process-local lease does **not** coordinate a separate writer process.
-Use exactly one retention checkpoint writer per canonical blob root, including
-across replicas; different server state roots do not exclude a shared blob root.
-Stop any external/old writers through their service manager before online apply.
-There is no standalone writer bypass. The lifetime shared external flock remains
-held between batches, so the offline exclusive CLI still refuses while the server
-is running. Online mode never upgrades that flock.
-
-After confirmation, the server replaces the preview checkpoint with one
-confirmed current-job snapshot
-in the private expiry directory **before** deletion and checkpoints between
-batches. Journal-before-unlink and pinned-directory fsync-before-completion
-preserve expiry durability. On restart, an unfinished confirmed snapshot becomes
+After confirmation, the server saves a confirmed current-job snapshot in the
+private expiry directory **before** deletion. That durable confirmation
+supersedes the unconfirmed preview; apply checkpoints between batches.
+Journal-before-unlink and pinned-directory fsync-before-completion preserve
+expiry durability. On restart, an unfinished confirmed snapshot becomes
 `interrupted`; deletion **never** resumes automatically. Request and confirm a
 new preview to recover eligible pending records. Shutdown rejects new jobs,
 finishes an admitted batch, quiesces drainers, waits for actual filesystem
 operations/maintenance-thread exit, and only then releases the lifetime flock.
-The state volume must survive replica replacement. A binary that predates
-preview checkpointing cannot read the new preview snapshot format; account for
-the snapshot in any rollback plan. Do not delete the expiry ledger to clear a
-preview.
+The state volume must survive a server restart or replacement. A binary that
+predates preview checkpointing cannot read the new preview snapshot format;
+account for the snapshot in any rollback plan. Do not delete the expiry ledger
+to clear a preview.
 The online API does not schedule itself or restart ingestion. Graph/session and
 queue state are never pruned. Nightly scheduling is a separate, explicit opt-in
 client command described below.
