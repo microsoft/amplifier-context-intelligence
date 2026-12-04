@@ -68,28 +68,28 @@ and at most five sample URIs. States are `previewing`, `ready`, `running`,
 `cancelling`, `completed`, `cancelled`, `failed`, and `interrupted`. Counts during
 apply describe the rescan and actual deletion; they need not equal the preview.
 
-**Monitoring after replacement.** Keep querying the same UUID. Retention
-restores in the background; it does not gate HTTP startup. The prune endpoints
-for status, preview and apply return `503` while restoring or if the checkpoint
-cannot be recovered. A `503` is not a missing job; don't start a replacement on
+**After a server restart or replacement (one active instance).** Keep querying
+the same UUID. Only one retention-capable server instance should serve this blob
+root at a time. Recovery runs in the background and does not gate HTTP startup;
+status, preview and apply return `503` while the checkpoint is restoring or
+unavailable. A `503` is not a missing job, so do not start another preview on
 that basis. After repairing a checkpoint read failure, an admin can request
 [one background recovery attempt](azure-deployment.md#recovering-from-a-busy-lock-or-inaccessible-retention-metadata)
-without restarting ingestion. The server saves
-the original cutoff, UUID and scan deadline, and checkpoints progress about
-every 30 seconds at scan-window boundaries. On the same mount it resumes from
-the last checkpoint. On a different mount it enumerates again but retains the
-counts for up to 16,384 checkpointed sessions. The partial session and any
-sessions beyond that cap are rescanned; the scan-window count can reset and
-`recovered_sessions` reports the number carried forward. The checkpoint is
-capped at 1 MiB, plus at most one equally bounded temporary file for atomic
-replacement. This bounds live checkpoint contents, not provider snapshots or
-other disk usage. The preview stops submitting scan windows after 96 hours
-from creation, including downtime. Restart does not change the saved deadline
-or original 15-minute approval window; enforcement after restart assumes a
-correct clock. Graceful shutdown does not add a final preview write. Already
-submitted filesystem work can still delay shutdown. A `404` is **not** proof
-of completion: the UUID is not current on that server. Verify the endpoint,
-server version and state volume before starting a replacement.
+without restarting ingestion.
+
+A saved `previewing` job retains its UUID, cutoff and original 96-hour scan
+deadline; a saved `ready` job retains its original 15-minute confirmation expiry.
+On the same mounted filesystem, scanning resumes from the last checkpoint. If
+the filesystem mount identity changed, the old scan cursor is discarded and the
+estimate is rebuilt; scan-window counts can reset and `recovered_sessions`
+reports carried-forward completed sessions. Downtime does not extend either
+window. A durably `failed` or `interrupted` preview is not automatically resumed.
+Use the live status to distinguish resumed progress from a terminal result.
+
+Graceful shutdown does not add a final preview checkpoint, and in-flight
+filesystem work can delay shutdown. A `404` is **not** proof of completion: the
+UUID is not current on that server. Verify the endpoint, server version and
+persistent state volume before deciding whether a new preview is needed.
 
 A confirmed job reports `completed` (or `cancelled`/`failed`) only after its final
 checkpoint has fully succeeded. While that last save is in flight, status stays
