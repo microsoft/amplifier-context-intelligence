@@ -298,8 +298,10 @@ Tests: `uv run pytest tests/test_retention_scheduler.py tests/test_retention_cli
   never resume confirmed deletion. Retain the disposable rollback and
   admission-to-drain regressions in `tests/integration/`.
 - Check refused preview diagnostics at the first `POST /admin/blobs/prune`,
-  not just at startup. Log the checkpoint step and bounded storage facts,
-  never request data, exception text, or dynamic paths.
+  not just at startup. Log the checkpoint step and numeric errno, never request
+  data, exception text, or dynamic paths. Retry only `EAGAIN`/`EWOULDBLOCK` for
+  a bounded number of attempts, rewriting the same atomic checkpoint; all other
+  failures stay fail-closed and must not publish `ready` or start deletion.
 - Parse blob URI paths as components without URL-decoding literal `%`, `?`, or `#`; retain structural, unsafe-component, metadata, and symlink guards.
 - A receipt `working_dir` scrub alone is not grounds for unsafe quarantine; refresh its digest and rebuild against the current DB. Legacy/v1 origin matching uses canonical source handle, ordinal, and line SHA without rewriting the old spool.
 - Both receipt DB rebuild paths preserve the existing ordinary file mode before payload copy; do not impose a fresh-DB mode policy or UID-folder rule.

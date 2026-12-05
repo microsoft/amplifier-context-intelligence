@@ -739,6 +739,29 @@ Use the server error, not the mere presence of a file, to choose the next step:
   job to resume. **`/recover` retries an eligible startup read, not a refused
   preview POST.** Keep retention paused; don't start another preview to test
   the repair. Verify a new blob write and readback separately.
+- **Preview scan reports `failed`/`scan`, especially if checkpoint I/O also failed:**
+  `phase=scan` alone does not identify whether scanning failed or saving its final
+  state failed. On builds containing bounded checkpoint retries, a transient
+  `EAGAIN`/`EWOULDBLOCK` logs `retention_checkpoint_io_retry`; an exhausted or
+  non-retryable write logs `retention_checkpoint_io_failed` with a fixed step,
+  exception class and numeric `errno`. The paired
+  `retention_preview_checkpoint_failed` record distinguishes the pre-save
+  outcome (`pre_checkpoint_state`, `pre_checkpoint_error`, and
+  `pre_checkpoint_errno`) from the final checkpoint error. These records contain
+  no path or raw exception text. A failed checkpoint does not publish `ready`
+  or authorize deletion. Do not infer readiness from `deleted=0` or other scan
+  counters. Query the exact UUID and current-job endpoint; do not create a
+  replacement preview merely to investigate.
+
+  If a server replica is replaced while a preview is unconfirmed, recovery uses
+  the last valid atomic `current-preview.json` checkpoint. A saved `previewing`
+  job may continue under the **same UUID**, with its original cutoff and deadline;
+  progress since the last saved cursor can be rescanned. A saved `ready` job keeps
+  its original confirmation expiry. Neither path confirms deletion or renews a
+  deadline. If startup cannot read the checkpoint, follow the explicit
+  `/recover` procedure below; that endpoint retries only an eligible startup
+  read, not a failed scan or terminal checkpoint write. Confirmed deletion is
+  never automatically resumed after replacement.
 - **`Blob root is busy`:** `.ci-blob-retention.lock` has a conflicting live
   handle; the lock file normally remains after release. Let the current server
   operation finish, or stop the server gracefully if necessary. If the server is

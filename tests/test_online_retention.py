@@ -564,6 +564,7 @@ async def test_refused_first_preview_does_not_poison_ingestion(
         refusal_records = [
             record for record in caplog.records
             if record.name == retention_service.__name__
+            and record.getMessage().startswith("retention_preview_refused ")
         ]
         # Without the failed mount policy, first admission can be retried; a
         # successful admission must not produce another refusal diagnostic.
@@ -571,8 +572,23 @@ async def test_refused_first_preview_does_not_poison_ingestion(
         assert [
             record for record in caplog.records
             if record.name == retention_service.__name__
+            and record.getMessage().startswith("retention_preview_refused ")
         ] == refusal_records
         assert len(refusal_records) == 1
+        checkpoint_records = [
+            record
+            for record in caplog.records
+            if record.name == retention_service.__name__
+            and record.getMessage().startswith("retention_checkpoint_io_failed ")
+        ]
+        if fault == "mkdir-denied":
+            assert len(checkpoint_records) == 1
+            assert checkpoint_records[0].getMessage() == (
+                "retention_checkpoint_io_failed kind=preview step=ensure_metadata "
+                "attempt=1 error=PermissionError errno=13"
+            )
+        else:
+            assert not checkpoint_records
         record = refusal_records[0]
         assert record.levelno == logging.WARNING
         assert record.exc_info is None and record.exc_text is None
@@ -1198,6 +1214,162 @@ async def test_preview_cancel_io_error_is_not_an_acknowledgement(preview_tree, m
         _assert_preview_only_checkpoint(root, before)
     finally:
         await reopened.close()
+
+
+async def test_preview_ready_checkpoint_retries_transient_eagain(
+    preview_tree, monkeypatch, caplog
+):
+    root, before = preview_tree
+    entered, release = threading.Event(), threading.Event()
+    scan = r.scan_window
+
+    def held(*args, **kwargs):
+        result = scan(*args, **kwargs)
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(r, "scan_window", held)
+    service = await RetentionService.open(root)
+    try:
+        admitted = await service.preview("30d")
+        assert await asyncio.to_thread(entered.wait, 5)
+        real_open = os.open
+        attempts = 0
+
+        def fail_once(name, *args, **kwargs):
+            nonlocal attempts
+            if name == "current-preview.tmp" and attempts == 0:
+                attempts += 1
+                raise BlockingIOError(
+                    errno.EAGAIN, "injected transient checkpoint error"
+                )
+            return real_open(name, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", fail_once)
+        with caplog.at_level(logging.WARNING, logger=retention_service.__name__):
+            release.set()
+            await finish(service)
+
+        status = service.status(admitted["id"])
+        assert attempts == 1
+        assert status["state"] == "ready" and status["confirmed"] is False
+        assert status["report"]["deleted"] == 0
+        assert _assert_preview_only_checkpoint(root, before)["state"] == "ready"
+        messages = [record.message for record in caplog.records]
+        assert any(
+            "retention_checkpoint_io_retry kind=preview step=open_staging "
+            "attempt=1 errno=" + str(errno.EAGAIN) in message
+            for message in messages
+        )
+        assert not any(
+            "retention_checkpoint_io_failed" in message for message in messages
+        )
+    finally:
+        release.set()
+        await service.close()
+
+
+@pytest.mark.parametrize(
+    "scan_error", [False, True], ids=["ready-save", "scan-error-save"]
+)
+async def test_persistent_preview_checkpoint_eagain_fails_closed_with_safe_diagnostics(
+    preview_tree, monkeypatch, caplog, scan_error
+):
+    root, before = preview_tree
+    entered, release = threading.Event(), threading.Event()
+    scan = r.scan_window
+
+    def held(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+            if scan_error:
+                raise r.RetentionError("injected scan failure")
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(r, "scan_window", held)
+    service = await RetentionService.open(root)
+    try:
+        admitted = await service.preview("30d")
+        assert await asyncio.to_thread(entered.wait, 5)
+        real_open = os.open
+        attempts = 0
+
+        def always_busy(name, *args, **kwargs):
+            nonlocal attempts
+            if name == "current-preview.tmp":
+                attempts += 1
+                raise BlockingIOError(errno.EAGAIN, "injected checkpoint error")
+            return real_open(name, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", always_busy)
+        with caplog.at_level(logging.WARNING, logger=retention_service.__name__):
+            release.set()
+            await finish(service)
+
+        status = service.status(admitted["id"])
+        expected_prior_state = "failed" if scan_error else "ready"
+        assert attempts == retention_service.CHECKPOINT_WRITE_ATTEMPTS
+        assert status["state"] == "failed" and status["confirmed"] is False
+        assert status["phase"] == "scan" and status["report"]["deleted"] == 0
+        assert status["error"] == (
+            "Checkpoint failed: Filesystem/ledger failure (BlockingIOError)"
+        )
+        with pytest.raises(JobConflict):
+            await service.start(admitted["id"], "prune")
+        saved = _assert_preview_only_checkpoint(root, before)
+        assert saved["id"] == admitted["id"] and saved["state"] == "previewing"
+
+        messages = [
+            record.message
+            for record in caplog.records
+            if record.name == retention_service.__name__
+        ]
+        assert any(
+            "retention_checkpoint_io_failed kind=preview step=open_staging "
+            f"attempt={retention_service.CHECKPOINT_WRITE_ATTEMPTS} "
+            f"error=BlockingIOError errno={errno.EAGAIN}" in message
+            for message in messages
+        )
+        assert any(
+            "retention_preview_checkpoint_failed "
+            f"pre_checkpoint_state={expected_prior_state} "
+            f"pre_checkpoint_error={'RetentionError' if scan_error else 'none'} "
+            "pre_checkpoint_errno=unknown "
+            "checkpoint_error=BlockingIOError "
+            f"checkpoint_errno={errno.EAGAIN}" in message
+            for message in messages
+        )
+        assert str(root) not in "\n".join(messages)
+        assert "injected" not in "\n".join(messages)
+
+        # A replacement process recovers the last durable unconfirmed preview;
+        # it does not adopt the in-memory failed state or infer confirmation.
+        identity = _preview_identity(admitted)
+        monkeypatch.setattr(os, "open", real_open)
+        await service.close()
+        reopened = await RetentionService.open(root)
+        try:
+            restored = reopened.status(admitted["id"])
+            assert restored["state"] == "previewing"
+            assert restored["confirmed"] is False
+            assert _preview_identity(restored) == identity
+            await finish(reopened)
+            recovered = reopened.status(admitted["id"])
+            assert recovered["state"] == "ready"
+            assert recovered["confirmed"] is False
+            assert _preview_identity(recovered) == identity
+            assert recovered["report"]["deleted"] == 0
+            with pytest.raises(JobConflict, match="confirmation"):
+                await reopened.start(admitted["id"], "yes")
+            assert _assert_preview_only_checkpoint(root, before)["state"] == "ready"
+        finally:
+            await reopened.close()
+    finally:
+        release.set()
+        await service.close()
 
 
 @pytest.mark.parametrize("phase", ["previewing", "ready"])
