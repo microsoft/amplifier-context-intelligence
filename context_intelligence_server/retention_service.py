@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import hashlib
 import json
 import logging
@@ -35,6 +36,8 @@ PREVIEW_VERSION = 2
 PREVIEW_MAX_NS = 96 * 60 * 60 * 10**9
 PREVIEW_CHECKPOINT_SECONDS = 30
 READY_NS = 15 * 60 * 10**9
+CHECKPOINT_WRITE_ATTEMPTS = 3
+CHECKPOINT_RETRY_DELAY_SECONDS = 0.025
 TERMINAL = {"completed", "cancelled", "failed", "interrupted"}
 
 
@@ -59,6 +62,13 @@ def _checkpoint_failure_reason(exc: Exception) -> str:
             return f"reason=filesystem errno={exc.errno}"
         return "reason=filesystem"
     return "reason=validation_or_recovery_failure"
+
+
+def _checkpoint_error_fields(exc: Exception) -> tuple[str, int | str]:
+    errno_value = (
+        exc.errno if isinstance(exc, OSError) and type(exc.errno) is int else "unknown"
+    )
+    return type(exc).__name__, errno_value
 
 
 class RetentionService:
@@ -613,22 +623,74 @@ class RetentionService:
         limit = PREVIEW_SNAPSHOT_LIMIT if preview else SNAPSHOT_LIMIT
         if len(body) > limit:
             raise r.RetentionError("Retention job checkpoint exceeds size limit")
-        with r.Root(self.path) as root:
-            created = r._ensure_metadata(root)
-            # Validate metadata without requiring writable ledger recovery.
-            with self._metadata(root) as ledger:
-                assert ledger.fd is not None
-                if created or preview:
-                    # Retry parent sync even if an earlier preview attempt
-                    # created this directory but did not persist its entry.
-                    os.fsync(root.fd)
-                self._write_snapshot(ledger, body, PREVIEW_SNAPSHOT if preview else SNAPSHOT)
+        kind = "preview" if preview else "confirmed"
+        snapshot = PREVIEW_SNAPSHOT if preview else SNAPSHOT
+
+        for attempt in range(1, CHECKPOINT_WRITE_ATTEMPTS + 1):
+            step = "open_blob_root"
+
+            def set_step(value: str) -> None:
+                nonlocal step
+                step = value
+
+            try:
+                with r.Root(self.path) as root:
+                    set_step("ensure_metadata")
+                    created = r._ensure_metadata(root)
+                    # Validate metadata without requiring writable ledger recovery.
+                    set_step("open_metadata")
+                    with self._metadata(root) as ledger:
+                        assert ledger.fd is not None
+                        if created or preview:
+                            # Retry parent sync even if an earlier preview attempt
+                            # created this directory but did not persist its entry.
+                            set_step("fsync_blob_root")
+                            os.fsync(root.fd)
+                        set_step("open_staging")
+                        self._write_snapshot(ledger, body, snapshot, set_step=set_step)
+                        set_step("close_metadata")
+                    set_step("close_blob_root")
+                return
+            except OSError as exc:
+                error, errno_value = _checkpoint_error_fields(exc)
+                retryable = exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+                if retryable and attempt < CHECKPOINT_WRITE_ATTEMPTS:
+                    logger.warning(
+                        "retention_checkpoint_io_retry kind=%s step=%s "
+                        "attempt=%s errno=%s",
+                        kind,
+                        step,
+                        attempt,
+                        errno_value,
+                    )
+                    # The serialized body is identical across attempts. Restart
+                    # the atomic write so partial staging data is never trusted.
+                    time.sleep(CHECKPOINT_RETRY_DELAY_SECONDS * attempt)
+                    continue
+                logger.error(
+                    "retention_checkpoint_io_failed kind=%s step=%s "
+                    "attempt=%s error=%s errno=%s",
+                    kind,
+                    step,
+                    attempt,
+                    error,
+                    errno_value,
+                )
+                raise
 
     @staticmethod
-    def _write_snapshot(ledger: r.Ledger, body: bytes, snapshot: str) -> None:
+    def _write_snapshot(
+        ledger: r.Ledger,
+        body: bytes,
+        snapshot: str,
+        *,
+        set_step: Callable[[str], None] | None = None,
+    ) -> None:
         name = snapshot.removesuffix(".json") + ".tmp"
         assert ledger.fd is not None
+        mark = set_step or (lambda _: None)
         flags = os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+        mark("open_staging")
         try:
             fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=ledger.fd)
             created = True
@@ -637,10 +699,13 @@ class RetentionService:
             fd = os.open(name, flags, dir_fd=ledger.fd)
             created = False
         with os.fdopen(fd, "wb") as stream:
+            mark("inspect_staging")
             st = os.fstat(stream.fileno())
             named = os.stat(name, dir_fd=ledger.fd, follow_symlinks=False)
             if r._identity(named) != r._identity(st):
-                raise r.UnsafeMetadataDirectory("Retention checkpoint temporary file was replaced")
+                raise r.UnsafeMetadataDirectory(
+                    "Retention checkpoint temporary file was replaced"
+                )
             if any(
                 not r._regular(s) or s.st_uid != os.geteuid() or s.st_mode & 0o077
                 for s in (named, st)
@@ -648,16 +713,29 @@ class RetentionService:
                 # Only this attempt's empty staging file, under the maintenance
                 # writer lease; never remove a previous checkpoint, tmp or DB.
                 if created and st.st_size == 0:
+                    mark("remove_unsafe_staging")
                     os.unlink(name, dir_fd=ledger.fd)
+                    mark("fsync_staging_directory")
                     os.fsync(ledger.fd)
-                raise r.UnsafeMetadataDirectory("Unsafe retention checkpoint temporary file")
+                raise r.UnsafeMetadataDirectory(
+                    "Unsafe retention checkpoint temporary file"
+                )
+            mark("truncate_staging")
             os.ftruncate(stream.fileno(), 0)
+            mark("write_staging")
             stream.write(body)
+            mark("flush_staging")
             stream.flush()
+            mark("fsync_staging")
             os.fsync(stream.fileno())
+            mark("close_staging")
+        mark("verify_metadata")
         ledger._check()
+        mark("replace_snapshot")
         os.replace(name, snapshot, src_dir_fd=ledger.fd, dst_dir_fd=ledger.fd)
+        mark("fsync_metadata_directory")
         os.fsync(ledger.fd)
+        mark("verify_replaced_metadata")
         ledger._check()
 
     def status(self, job_id: str | None = None) -> dict:
@@ -822,6 +900,7 @@ class RetentionService:
     async def _preview(self) -> None:
         job = self.job
         assert job is not None
+        prior_error: Exception | None = None
         try:
             if self.accepting and not self.cancel_requested.is_set():
                 await self._work(self._validate_preview)
@@ -830,6 +909,7 @@ class RetentionService:
             if self._expired(self._scan_deadline, job["preview_deadline_ns"]):
                 raise r.RetentionError("Preview scan deadline reached")
         except Exception as exc:  # noqa: BLE001 - Fail the preview without exposing arbitrary error text.
+            prior_error = exc
             outcome = {"state": "failed", "error": self._error(exc)}
         else:
             outcome = {}
@@ -844,9 +924,11 @@ class RetentionService:
                 expires = self._last_wall + READY_NS
                 outcome = {"state": "ready", "phase": "ready", "expires_ns": expires}
                 self._ready_deadline = self._deadline(expires)
-            await self._finish_preview(outcome)
+            await self._finish_preview(outcome, prior_error=prior_error)
 
-    async def _finish_preview(self, outcome: dict) -> None:
+    async def _finish_preview(
+        self, outcome: dict, *, prior_error: Exception | None = None
+    ) -> None:
         """Checkpoint before publishing ready, cancel, or failure."""
         job, report = self.job, self.report
         progress = self._progress
@@ -862,6 +944,22 @@ class RetentionService:
             if not await self._work(save, exclusive=True):
                 return
         except Exception as exc:  # noqa: BLE001 - Never certify a failed checkpoint.
+            error, errno_value = _checkpoint_error_fields(exc)
+            prior_error_type, prior_errno = (
+                _checkpoint_error_fields(prior_error)
+                if prior_error is not None
+                else ("none", "unknown")
+            )
+            logger.error(
+                "retention_preview_checkpoint_failed "
+                "pre_checkpoint_state=%s pre_checkpoint_error=%s "
+                "pre_checkpoint_errno=%s checkpoint_error=%s checkpoint_errno=%s",
+                outcome.get("state", "unknown"),
+                prior_error_type,
+                prior_errno,
+                error,
+                errno_value,
+            )
             if outcome["state"] == "cancelled":
                 # The old snapshot may still be current. Keep this UUID
                 # retryable and block confirmation while cancellation is pending.
@@ -893,7 +991,9 @@ class RetentionService:
             try:
                 self._clock()
             except r.RetentionError as exc:
-                await self._finish_preview({"state": "failed", "error": str(exc)})
+                await self._finish_preview(
+                    {"state": "failed", "error": str(exc)}, prior_error=exc
+                )
                 raise JobConflict(str(exc)) from exc
             if self._expired(self._ready_deadline, job["expires_ns"]):
                 raise JobConflict(
@@ -914,7 +1014,7 @@ class RetentionService:
         confirmed = {**job, "confirmed": True, "state": "running", "phase": "checkpoint"}
         try:
             await self._work(lambda: self._save_confirmed(confirmed, report), exclusive=True)
-        except Exception as exc:  # noqa: BLE001 - A post-replace failure is ambiguous.
+        except Exception as exc:  # A post-replace failure is ambiguous.
             logger.error("Retention confirmation checkpoint unavailable (%s)", type(exc).__name__)
             self._confirmation_uncertain = True
             raise JobUnavailable("Confirmation checkpoint uncertain; restart to recover") from exc
