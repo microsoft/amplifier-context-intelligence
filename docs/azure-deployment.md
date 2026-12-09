@@ -342,6 +342,11 @@ needed. Ordinary boots use the enabled service with local
    `cypher-shell` password prompt, never a password argument). Verify a query
    such as `RETURN 1;`, expected retained graph data and the `system` store, then
    `RETURN apoc.version();` and `RETURN gds.version();` against the pinned versions.
+   Confirm URL loading is blocked (the template sets
+   `internal.dbms.cypher_ip_blocklist=0.0.0.0/0,::/0`; the graph never loads data
+   from URLs): `LOAD CSV FROM 'https://example.com/' AS row RETURN row LIMIT 1;`
+   must fail with "blocked via the configuration property
+   internal.dbms.cypher_ip_blocklist".
    Exercise an APOC function and a GDS algorithm on disposable test data separately;
    HTTP availability alone proves none of these.
 

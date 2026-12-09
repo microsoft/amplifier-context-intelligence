@@ -69,6 +69,7 @@ write_files:
       dbms.security.auth_enabled=true
       dbms.security.procedures.unrestricted=gds.*,apoc.*
       dbms.security.procedures.allowlist=gds.*,apoc.*
+      internal.dbms.cypher_ip_blocklist=0.0.0.0/0,::/0
       db.tx_log.rotation.retention_policy=2 days 2G
       server.windows_service_name=neo4j
       server.jvm.additional=-XX:+UseG1GC
