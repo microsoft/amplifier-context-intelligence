@@ -275,19 +275,22 @@ and credentials remain in the retained `system` database.
 
 **Required layout:** whole-disk ext4 mounted by filesystem UUID at
 `/mnt/neo4j-data`, with Neo4j data **at the mount root**, not a nested `data/`.
-Before package installation the template requires `databases/neo4j`,
-`databases/system`, `transactions/neo4j` and `server_id` beneath that root,
-the Neo4j UID/GID **113:122**, and ownership **113:122** on `databases/neo4j`.
-Investigate incompatible storage; do not repair it with an ownership migration
-or an empty-store fallback.
+Before package installation the template requires nonempty `neostore` metadata
+files in both `databases/neo4j` and `databases/system`, the `transactions/neo4j`
+directory and a nonempty `server_id` beneath that root, the Neo4j UID/GID
+**113:122**, and ownership **113:122** on `databases/neo4j`. These are presence
+checks, not a database integrity check. Investigate incompatible storage; do
+not repair it with an ownership migration or an empty-store fallback.
 
-The template blocks package auto-start, installs **Java 21** and pinned
+The template gates only the `neo4j` systemd unit, installs **Java 21** and pinned
 **Neo4j Community `1:5.26.27`**, and reconstructs configuration and plugins on
 the **OS disk**. APOC Core **5.26.27** comes from the package; GDS **2.13.11**
 is downloaded from the pinned source. Both JARs are SHA-256 checked before
 installation in `/var/lib/neo4j/plugins`; no retained-plugin preparation is
-needed. Ordinary boots use the enabled service with local
-`RequiresMountsFor=/mnt/neo4j-data`, not a Key Vault/auth startup dependency.
+needed. Provisioning validates the installed configuration before marking Neo4j
+ready. On later boots the unit still requires the mount, readiness marker and
+both nonempty metadata files, not a Key Vault/auth startup dependency. Other
+services' startup and package policies are unchanged.
 
 #### Rehearse recovery before a production rebuild
 
@@ -325,6 +328,9 @@ needed. Ordinary boots use the enabled service with local
    diagnostics only: the Neo4j discovery response does not provide Application
    Health v2 state. Neither probe verifies authentication. Do not combine
    `AutomaticByPlatform` patch mode with automatic OS image upgrades.
+   Before enabling automatic upgrades, confirm the pinned package and plugin
+   sources remain available and the pinned apt signing key will still be valid
+   for the rollout window. Review any key rotation; never bypass verification.
 4. On the isolated guest, check completion and the actual mount/source:
 
    ```bash
@@ -342,18 +348,20 @@ needed. Ordinary boots use the enabled service with local
    `cypher-shell` password prompt, never a password argument). Verify a query
    such as `RETURN 1;`, expected retained graph data and the `system` store, then
    `RETURN apoc.version();` and `RETURN gds.version();` against the pinned versions.
-   Confirm URL loading is blocked (the template sets
-   `internal.dbms.cypher_ip_blocklist=0.0.0.0/0,::/0`; the graph never loads data
-   from URLs): `LOAD CSV FROM 'https://example.com/' AS row RETURN row LIMIT 1;`
-   must fail with "blocked via the configuration property
-   internal.dbms.cypher_ip_blocklist".
+   Check that the installed `/etc/neo4j/neo4j.conf` contains exactly one
+   `internal.dbms.cypher_ip_blocklist=0.0.0.0/0,::/0` entry and that
+   `neo4j-admin server validate-config` passes for that configuration. This is
+   Neo4j's URL-loading control, not a VM-wide egress restriction. Revalidate the
+   internal setting when changing the Neo4j version pin.
    Exercise an APOC function and a GDS algorithm on disposable test data separately;
    HTTP availability alone proves none of these.
 
-**Evidence boundary:** The template author reported successful first boot and
-manual reimage with a copied disk on Ubuntu 22.04 LTS Gen2. Automatic rolling
-OS image upgrades, production cutover and compliance acceptance still require
-separate validation.
+**Evidence boundary:** The November 24 first-boot and manual-reimage rehearsal on
+a copied disk with Ubuntu 22.04 LTS Gen2 predates the URL blocklist and the
+current startup and retained-store guards. Rehearse the current template on a
+restored copy before production cutover or automatic rolling OS image upgrades.
+Neither configuration validation nor the earlier rehearsal establishes
+production or compliance acceptance.
 
 #### Separate one-time greenfield workflow — not implemented
 

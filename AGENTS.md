@@ -28,9 +28,12 @@ See [README.md](README.md) for full setup instructions.
 
 `deployment/neo4j/vmss-cloud-init.yaml` rebuilds the OS around an initialized
 data disk. See Step 2c of `docs/azure-deployment.md` for rebuild, snapshot
-restore, and the separate greenfield path. Keep filled deployment inputs out of
-Git. Validate the template offline with `cloud-init schema`; never execute its
-guest provisioner on the development host or test with the live disk.
+restore, and the separate greenfield path. Only the `neo4j` systemd unit is
+gated; do not add a machine-wide package startup policy. Keep the readiness
+marker behind config validation and the nonempty `neostore` checks for both
+retained databases. Keep filled inputs out of Git. Validate the template with
+`cloud-init schema`; never execute its provisioner on the host or use a live
+disk for tests.
 
 ---
 
