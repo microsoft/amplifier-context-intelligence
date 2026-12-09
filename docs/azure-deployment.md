@@ -304,12 +304,16 @@ runcmd:
   # 4. Bind Bolt on the private interface + allow the plugin procedures.
   #    Set ONLY `unrestricted` — an `allowlist` of apoc.*,gds.* would block the
   #    built-in db.*/dbms.* procedures the server relies on.
+  #    Block URL loading: the graph is only written by the server over Bolt and
+  #    never loads data from URLs, so LOAD CSV / apoc.load.* get no network
+  #    access (the VM itself has outbound internet for OS updates).
   - |
     set -euxo pipefail
     CONF=/etc/neo4j/neo4j.conf
     sed -i 's/^#\?server.default_listen_address=.*/server.default_listen_address=0.0.0.0/' "$CONF"
     sed -i 's/^#\?server.bolt.listen_address=.*/server.bolt.listen_address=0.0.0.0:7687/' "$CONF"
     echo 'dbms.security.procedures.unrestricted=apoc.*,gds.*' >> "$CONF"
+    echo 'internal.dbms.cypher_ip_blocklist=0.0.0.0/0,::/0' >> "$CONF"
   # 5. Set an initial password, then start. Capture the password into Key Vault
   #    (kv-context-intel) out of band so the web app's NEO4J_PASSWORD secretRef matches.
   - neo4j-admin dbms set-initial-password "$(openssl rand -base64 24)"
@@ -323,6 +327,13 @@ public SSH):
 ```cypher
 RETURN apoc.version();
 RETURN gds.version();
+```
+
+and that URL loading is blocked (expect an error ending in "is blocked via the
+configuration property internal.dbms.cypher_ip_blocklist"):
+
+```cypher
+LOAD CSV FROM 'https://example.com/' AS row RETURN row LIMIT 1;
 ```
 
 ### 2d. How the web app reaches it
