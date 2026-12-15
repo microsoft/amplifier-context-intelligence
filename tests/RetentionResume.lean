@@ -1,0 +1,149 @@
+/- Proposed protocol only, not current RET-1. Run: lean tests/RetentionResume.lean
+One serialized writer; committed records survive replacement, without rollback.
+A crash before a commit observes its predecessor. No ambiguous record is usable.
+Job includes canonical volume identity, not just its path. Validation and claim
+run on a background executor after readiness. The unique owner drains before
+handoff. Cancellation is acknowledged only after that drain and durable stop.
+
+Project the ledger onto one arbitrary eligible physical generation. pending is
+committed before unlink; absent includes a crash before ledger reconciliation.
+Unlink requires a fresh identity check under exclusion. No recreation of that
+generation, no external writers. Actual enumeration may replay from the start.
+The progress argument separately abstracts a finite stable pass, not a promise
+of termination under churn, hung storage, starvation or perpetual crashes.
+-/
+import Lean
+namespace RetentionResume
+structure Job where
+  uuid : Nat
+  volume : Nat
+  cutoff : Nat
+  started : Nat
+  expires : Nat
+  deriving DecidableEq
+
+inductive Record where
+  | ready | legacy | invalid | active (j : Job) | stopped | complete
+  deriving DecidableEq
+inductive Item where
+  | live | pending | absent | settled
+  deriving DecidableEq
+structure State where
+  disk : Record
+  owner : Option Job
+  item : Item
+  unlinks : Nat
+
+def boot (s : State) : State := {s with owner := none}
+-- Admission of ordinary HTTP does not inspect disk or wait on a worker.
+def startup (s : State) := (true, boot s)
+def claim (s : State) (expected : Job) : State :=
+  if s.owner = none ∧ s.disk = .active expected then
+    {s with owner := some expected} else s
+
+theorem background_only (a b : State) : (startup a).1 = true ∧
+    (startup a).1 = (startup b).1 ∧ (startup a).2.owner = none := ⟨rfl, rfl, rfl⟩
+
+theorem exact_recovery (s : State) (j : Job) :
+    (claim (boot s) j).owner = some j ↔ s.disk = .active j := by
+  simp [claim, boot]; split <;> simp_all
+
+theorem exclusive (s : State) (j k : Job) (h : s.owner = some k) :
+    claim s j = s := by simp [claim, h]
+
+-- j is the original READY identity, t the time of the sole explicit admin
+-- confirmation. The transition is the durable commit, not its HTTP reply.
+inductive Step (j : Job) (t mtime : Nat) : State → State → Prop where
+  | confirm (valid : t < j.expires) :
+      Step j t mtime ⟨.ready, none, .live, 0⟩ ⟨.active j, some j, .live, 0⟩
+  | restart (s) : Step j t mtime s (boot s)
+  | acquire (s k) : Step j t mtime s (claim s k)
+  | mark (old : mtime < j.cutoff) :
+      Step j t mtime ⟨.active j, some j, .live, 0⟩ ⟨.active j, some j, .pending, 0⟩
+  | unlink (n) : Step j t mtime ⟨.active j, some j, .pending, n⟩
+      ⟨.active j, some j, .absent, n+1⟩
+  | reconcile (n) : Step j t mtime ⟨.active j, some j, .absent, n⟩
+      ⟨.active j, some j, .settled, n⟩
+  | cancel (i n) : Step j t mtime ⟨.active j, some j, i, n⟩ ⟨.stopped, none, i, n⟩
+  | finish (n) : Step j t mtime ⟨.active j, some j, .settled, n⟩
+      ⟨.complete, none, .settled, n⟩
+
+inductive Path (j : Job) (t m : Nat) (a : State) : State → Prop where
+  | refl : Path j t m a a
+  | next {b c} : Path j t m a b → Step j t m b c → Path j t m a c
+
+def Safe (j : Job) (t m : Nat) (s : State) : Prop :=
+  (∀ k, s.owner = some k → k = j ∧ s.disk = .active j) ∧
+  (∀ k, s.disk = .active k → k = j ∧ t < j.expires) ∧
+  (s.item ≠ .live → t < j.expires ∧ m < j.cutoff) ∧
+  s.unlinks = (if s.item = .absent ∨ s.item = .settled then 1 else 0)
+
+theorem preserve {j t m a b} (h : Safe j t m a) (e : Step j t m a b) : Safe j t m b := by
+  cases e with
+  | acquire s k =>
+    unfold claim; split
+    · rename_i p
+      exact ⟨by simp; exact ⟨(h.2.1 k p.2).1, p.2.trans (by rw [(h.2.1 k p.2).1])⟩, h.2⟩
+    · exact h
+  | restart => exact ⟨by simp [boot], h.2⟩
+  | _ => simp_all [Safe]
+
+theorem arbitrary_crashes {j t m s}
+    (p : Path j t m ⟨.ready, none, .live, 0⟩ s) : Safe j t m s := by
+  induction p with
+  | refl => simp [Safe]
+  | next _ e ih => exact preserve ih e
+
+theorem terminal_absorbs {j t m a b} (closed : a.disk = .stopped ∨ a.disk = .complete)
+    (idle : a.owner = none) (p : Path j t m a b) : b = a := by
+  induction p with
+  | refl => rfl
+  | next _ e ih =>
+    subst_vars
+    cases e <;> rcases closed with h | h <;> simp_all [boot, claim]
+    all_goals rw [← h, ← idle]
+
+-- A constructive suffix from every durable cut, even after READY has expired.
+theorem can_finish (j : Job) (t m : Nat) (old : m < j.cutoff) (i : Item) (n : Nat)
+    (safe : Safe j t m ⟨.active j, none, i, n⟩) :
+    Path j t m ⟨.active j, none, i, n⟩ ⟨.complete, none, .settled, 1⟩ := by
+  have start : Path j t m ⟨.active j, none, i, n⟩ ⟨.active j, some j, i, n⟩ := by
+    simpa [claim] using (Path.next (Path.refl (j := j) (t := t) (m := m)
+      (a := ⟨.active j, none, i, n⟩)) (.acquire _ j))
+  have count := safe.2.2.2
+  cases i <;> simp at count <;> subst n
+  · exact ((((start.next (.mark old)).next (.unlink 0)).next (.reconcile 1)).next (.finish 1))
+  · exact (((start.next (.unlink 0)).next (.reconcile 1)).next (.finish 1))
+  · exact ((start.next (.reconcile 1)).next (.finish 1))
+  · exact start.next (.finish 1)
+
+-- For a stable pass of n remaining units, only successful units reduce debt.
+-- Replayed enumeration and replacement do not earn progress credit.
+def debt : Nat → List Bool → Nat
+  | n, [] => n
+  | n, ok :: xs => debt (if ok then n-1 else n) xs
+
+theorem enough_commits (xs : List Bool) (n : Nat) (h : n ≤ xs.count true) : debt n xs = 0 := by
+  induction xs generalizing n with
+  | nil => simp_all [debt]
+  | cons b xs ih => cases b <;> simp [debt] <;> apply ih <;> simp at h <;> omega
+
+-- Legacy interruption is permanent for this job, even across repeated claims.
+theorem legacy_interrupted {j t m a b} (legacy : a.disk = .legacy)
+    (idle : a.owner = none) (p : Path j t m a b) : b = a := by
+  induction p with
+  | refl => rfl
+  | next _ e ih =>
+    subst_vars
+    cases e <;> simp_all [boot, claim]
+    rw [← legacy, ← idle]
+
+#print axioms arbitrary_crashes
+#print axioms legacy_interrupted
+#print axioms exact_recovery
+#print axioms exclusive
+#print axioms background_only
+#print axioms terminal_absorbs
+#print axioms can_finish
+#print axioms enough_commits
+end RetentionResume
