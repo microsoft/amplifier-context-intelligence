@@ -1,6 +1,42 @@
 # Context Intelligence Server contracts
 
+These are the boundaries behind the [product vision](VISION.md). **Current:**
+ING-1 and READ-1 summarize existing service commitments; RST-1 and RET-1
+govern restart. **Proposed:** RET-2 changes recovery, not access policy.
+The version on the accepted branch governs; review drafts and passing tests
+do not change it. For a deployed build consult that release's documentation.
+
+## ING-1 — Acceptance transfers responsibility
+
+Forwarders rely on ingestion to durably enqueue an event before responding
+`202 Accepted` to `POST /events`. The server then owns recovery of queued
+work, including after replacement. Graph visibility follows processing;
+acceptance promises neither immediate visibility nor unlimited retries.
+The drain worker can change batching without changing that handoff.
+
+**Check:** Interrupt processing after acceptance on disposable storage.
+Restart with a backlog, verify HTTP opens without waiting for it to empty,
+then follow a valid event through to a query with dependencies restored and
+no second POST. Acknowledging a failed enqueue breaks the promise.
+
+## READ-1 — Reading evidence is distinct from changing it
+
+Readers rely on the API to apply the configured access policy to graph
+queries and blob reads. The operator chooses the supported access mode;
+the server enforces it, not the client. A read-only grant does not confer
+write or prune authority. This is not a promise of per-workspace isolation
+or indefinite blob availability. See the [API and settings](README.md).
+
+**Check:** In an authenticated disposable fixture, follow an allowed query
+to a retained blob with a read-only grant. Verify the same grant cannot
+admit a write or start a prune. Repeat after restart. The client may
+present the evidence differently; it cannot widen the grant.
+
 ## RST-1 — Optional maintenance does not gate startup
+
+Callers rely on the service lifecycle to isolate retention faults. Operators
+must check the relevant dependency or job, not infer readiness from HTTP.
+The recovery implementation can vary within the following limits.
 
 When the existing core startup requirements are satisfied, the HTTP lifespan
 must reach readiness without waiting for a retention checkpoint read, decode,
@@ -40,6 +76,10 @@ rewrite, or uncertain confirmation is not eligible for an in-process retry.
 The retry does not reset job state, extend deadlines, or authorize deletion.
 
 ## RET-1 — Preview recovery is bounded and cannot authorize deletion
+
+Operators decide whether to apply. Retention owns recovery of the preview,
+not permission to repeat a deletion. Scan strategy is open within these
+storage and compatibility limits.
 
 On a supported, persistent volume with one checkpoint writer per canonical
 blob root, a valid unconfirmed checkpoint resumes the same UUID, cutoff, and
@@ -94,7 +134,7 @@ replica lifetime can prevent reclamation indefinitely.
   approval. Before acknowledging or deleting, durably bind the job, cutoff,
   volume and inventory generation. Resume only that unfinished operation under
   exclusive ownership, even after READY expires. Never upgrade legacy jobs;
-  interruption and all terminal decisions are final. Ambiguity, stale approval,
+  legacy interruption and all terminal decisions are final. Ambiguity, stale approval,
   incompatible rollback or uncertain ownership blocks maintenance only.
 - On restart, upgrade or downgrade, resume unfinished new-format preview or
   confirmed work only if this reader explicitly supports the persisted job
@@ -121,7 +161,19 @@ replica lifetime can prevent reclamation indefinitely.
   release leases between them and back off under foreground demand. Require
   fair admission under sustained traffic with spare capacity.
 
-**Review gates:** Demonstrate repeated process kills before/after each durable
+**Example, not a new deadline:** A confirmed job resumes after six days,
+then again six days after that successful recovery, if otherwise eligible.
+A boot that only reads the record on day six leaves the job too old on day
+twelve. Under RET-1 neither restart resumes confirmed work.
+
+**Before implementation:** Model discovery, approval, settlement and scheduling
+together in Lean. Check whether repeated short runs can discover new entries
+even when a remount presents the same directory prefix. Deduplication alone
+does not establish progress. State the required enumeration, clock and storage
+guarantees; revise the design if they cannot be supported. Inventory layout
+and batch tuning remain open.
+
+**Before adoption:** Demonstrate repeated process kills before/after each durable
 transition, remount reordering, replacement, cancellation and downgrade/re-upgrade
 on disposable storage. Compare with uninterrupted results. Block each recovery
 stage and exercise health, ingestion and queries before release. Compare boot
@@ -129,3 +181,18 @@ and foreground latency and throughput with a no-recovery baseline under load.
 `lean tests/RetentionResume.lean` checks an abstract protocol, not the inventory,
 scheduler, storage guarantees or latency. Require evidence for those separately
 before adopting this proposal and updating the operator and contributor rules.
+
+## Changing a shared promise
+
+Start with a failing user scenario and identify the affected contract here.
+For example, if recovery delays a reader, test RST-1 with a blocked worker
+before changing retention policy. If the existing promise is right, repair
+the behavior and keep the regression. If the promise must change, show the
+old and proposed behavior, tradeoff and affected callers to the responsible
+maintainers. Record their decision, scope and revision in the review.
+Update affected tests, [operator guidance](docs/service-setup.md) and
+[contributor guidance](AGENTS.md) together and check the combined experience.
+Keep measured results with the reviewed build, not in the agreement.
+
+Review approach: [Converge shared direction](https://github.com/microsoft/amplifier-converge/blob/9c785283c6ef16782ad7847e3ef3ddc8ac7e6462/contracts/shared-direction-contract.md)
+and [worked review scenarios](https://github.com/microsoft/amplifier-converge/blob/9c785283c6ef16782ad7847e3ef3ddc8ac7e6462/guides/reviewer-guide.md).
