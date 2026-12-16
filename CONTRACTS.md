@@ -96,6 +96,23 @@ replica lifetime can prevent reclamation indefinitely.
   exclusive ownership, even after READY expires. Never upgrade legacy jobs;
   interruption and all terminal decisions are final. Ambiguity, stale approval,
   incompatible rollback or uncertain ownership blocks maintenance only.
+- On restart, upgrade or downgrade, resume unfinished new-format preview or
+  confirmed work only if this reader explicitly supports the persisted job
+  protocol version (including inventory and ledger semantics). This is not
+  the server release number. Never rewrite unknown formats. A compatible
+  reader must revalidate unchanged state and all gates on return.
+- Require `last_active_at <= now <= last_active_at + 168h` in trusted UTC
+  at recovery commit. Exactly seven days qualifies; older work stays
+  interrupted and requires a fresh preview. Missing, future or untrusted
+  timestamps block recovery. Use the last durable activity as a conservative
+  proxy for an abrupt halt, not creation time, file mtime or server boot.
+- Initialize activity at start and advance it with committed progress.
+  After validation under exclusive ownership, atomically record the successful
+  restart (`last_started_at` and `last_active_at`) before admitting work.
+  Repeated recoveries use that new anchor. Reads, failed attempts and mere
+  process starts never refresh it. No refresh changes the cutoff, original
+  scan deadline, READY expiry or approval. Test successive six-day gaps,
+  the exact boundary and one tick beyond, including a failed intervening boot.
 - Reconcile ledger intent, unlink and settlement against the same physical
   generation. Preserve replacements. Fence cancellation before admitting more
   work. Bound inventory space separately and reserve checkpoint headroom;

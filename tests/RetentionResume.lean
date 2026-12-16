@@ -1,3 +1,4 @@
+-- Inner protocol only: assumes the recovery gate below admits the claim.
 /- Proposed protocol only, not current RET-1. Run: lean tests/RetentionResume.lean
 One serialized writer; committed records survive replacement, without rollback.
 A crash before a commit observes its predecessor. No ambiguous record is usable.
@@ -131,6 +132,67 @@ theorem enough_commits (xs : List Bool) (n : Nat) (h : n ≤ commits xs) : debt 
   induction xs generalizing n with
   | nil => simp_all [debt, commits]
   | cons b xs ih => cases b <;> simp [debt] <;> apply ih <;> simp [commits] at h <;> omega
+
+-- Refine the inner ownership model with a persisted protocol and UTC seconds.
+-- The stamp belongs to this exact job. Assume trusted time and atomic commits.
+-- supported lists complete protocol versions, not application releases.
+structure Stamp where
+  version : Nat
+  lastActive : Nat
+
+def week : Nat := 604800
+
+def eligible (d : Stamp) (supported : List Nat) (now : Nat) : Prop :=
+  d.version ∈ supported ∧ d.lastActive ≤ now ∧ now ≤ d.lastActive + week
+
+instance (d : Stamp) (vs : List Nat) (now : Nat) : Decidable (eligible d vs now) := by
+  unfold eligible
+  infer_instance
+
+-- Called after boot. A rejected or uncommitted attempt retains the old stamp.
+def recover (s : State) (j : Job) (d : Stamp) (vs : List Nat) (now : Nat)
+    (committed : Bool) : State × Stamp :=
+  if committed = true ∧ s.disk = .active j ∧ eligible d vs now then
+    (claim (boot s) j, {d with lastActive := now})
+  else (boot s, d)
+
+theorem recovery_gate (s : State) (j : Job) (d : Stamp) (vs : List Nat)
+    (now : Nat) (ok : Bool) :
+    (recover s j d vs now ok).1.owner = some j ↔
+      ok = true ∧ s.disk = .active j ∧ eligible d vs now := by
+  unfold recover
+  split
+  · rename_i h
+    exact iff_of_true ((exact_recovery s j).mpr h.2.1) h
+  · simp_all [boot]
+
+theorem no_refresh (s : State) (j : Job) (d : Stamp) (vs : List Nat)
+    (now : Nat) (ok : Bool)
+    (bad : ok = false ∨ d.version ∉ vs ∨ now < d.lastActive ∨ d.lastActive + week < now) :
+    recover s j d vs now ok = (boot s, d) := by
+  unfold recover
+  apply if_neg
+  rintro ⟨hc, _, hv, hl, hu⟩
+  rcases bad with h | h | h | h
+  · simp_all
+  · exact h hv
+  · exact Nat.not_lt_of_ge hl h
+  · exact Nat.not_lt_of_ge hu h
+
+-- A second compatible reader uses the first commit, not the original start.
+theorem repeated_resume (s : State) (j : Job) (d : Stamp) (v w : List Nat)
+    (a b : Nat) (active : s.disk = .active j) (first : eligible d v a)
+    (supported : d.version ∈ w) (ordered : a ≤ b) (recent : b ≤ a + week) :
+    let r := recover s j d v a true
+    recover r.1 j r.2 w b true = (claim (boot s) j, {d with lastActive := b}) := by
+  have second : eligible {d with lastActive := a} w b := ⟨supported, ordered, recent⟩
+  simp [recover, active, first, second, claim, boot]
+
+example : eligible ⟨2, 0⟩ [2] 604800 := by decide
+example : ¬ eligible ⟨2, 0⟩ [2] 604801 := by decide
+#print axioms recovery_gate
+#print axioms no_refresh
+#print axioms repeated_resume
 
 -- Legacy interruption is permanent for this job, even across repeated claims.
 theorem legacy_interrupted {j t m a b} (legacy : a.disk = .legacy)
