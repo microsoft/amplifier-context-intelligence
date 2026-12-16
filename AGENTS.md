@@ -313,6 +313,9 @@ Tests: `uv run pytest tests/test_retention_scheduler.py tests/test_retention_cli
   data, exception text, or dynamic paths. Retry only `EAGAIN`/`EWOULDBLOCK` for
   a bounded number of attempts, rewriting the same atomic checkpoint; all other
   failures stay fail-closed and must not publish `ready` or start deletion.
+- In preview scans, retry transient root-entry `stat` before advancing the
+  directory cookie. Never replay a partial window or retry close or deletion.
+  Log the primary failure stage and errno even if the terminal checkpoint succeeds.
 - Parse blob URI paths as components without URL-decoding literal `%`, `?`, or `#`; retain structural, unsafe-component, metadata, and symlink guards.
 - A receipt `working_dir` scrub alone is not grounds for unsafe quarantine; refresh its digest and rebuild against the current DB. Legacy/v1 origin matching uses canonical source handle, ordinal, and line SHA without rewriting the old spool.
 - Both receipt DB rebuild paths preserve the existing ordinary file mode before payload copy; do not impose a fresh-DB mode policy or UID-folder rule.

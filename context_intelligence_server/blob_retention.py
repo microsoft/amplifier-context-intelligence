@@ -8,6 +8,7 @@ protect against unsafe on-disk entries, not a hostile process with our own uid.
 from __future__ import annotations
 
 import ctypes
+import errno
 import fcntl
 import hashlib
 import os
@@ -905,6 +906,19 @@ def _directory_entries(fd: int, cookie: int) -> Iterator[Iterator[tuple[str, int
             raise OSError(ctypes.get_errno(), "closedir failed")
 
 
+def _root_entry_stat(fd: int, name: str, *, preview: bool) -> os.stat_result:
+    # Retry just this read, never the surrounding directory stream or close.
+    retries = 2 if preview else 0
+    while True:
+        try:
+            return os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError as exc:
+            if not retries or exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            retries -= 1
+            time.sleep(0.001)
+
+
 def scan_window(
     path: Path,
     cursor: ScanCursor,
@@ -944,16 +958,16 @@ def scan_window(
                 with _directory_entries(root.fd, cursor.root_cookie) as entries:
                     for name, cookie in entries:
                         inspected += 1
-                        cursor.root_cookie = cookie
                         if name not in (".", "..", LOCK, METADATA) and (
                             progress is None or progress.key(name) not in progress.completed
                         ):
                             try:
                                 component(name)
-                                st = os.stat(
-                                    name, dir_fd=root.fd, follow_symlinks=False
+                                st = _root_entry_stat(
+                                    root.fd, name, preview=progress is not None
                                 )
                                 if stat.S_ISDIR(st.st_mode):
+                                    cursor.root_cookie = cookie
                                     cursor.session = name
                                     cursor.session_cookie = 0
                                     cursor.blobs_identity = None
@@ -963,6 +977,7 @@ def scan_window(
                                 report.skipped += 1
                             except (ValueError, FileNotFoundError):
                                 report.skipped += 1
+                        cursor.root_cookie = cookie
                         if full():
                             return items
                     else:

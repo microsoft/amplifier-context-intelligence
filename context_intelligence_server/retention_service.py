@@ -890,7 +890,9 @@ class RetentionService:
                 break
             job["windows"] += 1
             if not applying and self.accepting and time.monotonic() >= checkpoint_at:
+                self._preview_stage = "periodic_checkpoint"
                 await self._work(checkpoint, exclusive=True)
+                self._preview_stage = "scan"
                 checkpoint_at = time.monotonic() + PREVIEW_CHECKPOINT_SECONDS
             if applying and items and not self.cancel_requested.is_set():
                 await self._batch(items)
@@ -901,15 +903,24 @@ class RetentionService:
         job = self.job
         assert job is not None
         prior_error: Exception | None = None
+        self._preview_stage = "validation"
         try:
             if self.accepting and not self.cancel_requested.is_set():
                 await self._work(self._validate_preview)
+            self._preview_stage = "scan"
             await self._scan(applying=False)
             self._clock()
             if self._expired(self._scan_deadline, job["preview_deadline_ns"]):
                 raise r.RetentionError("Preview scan deadline reached")
         except Exception as exc:  # noqa: BLE001 - Fail the preview without exposing arbitrary error text.
             prior_error = exc
+            error, errno_value = _checkpoint_error_fields(exc)
+            logger.error(
+                "retention_preview_failed stage=%s errno=%s error=%s",
+                self._preview_stage,
+                errno_value,
+                error,
+            )
             outcome = {"state": "failed", "error": self._error(exc)}
         else:
             outcome = {}

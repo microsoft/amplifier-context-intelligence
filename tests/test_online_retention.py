@@ -1216,6 +1216,79 @@ async def test_preview_cancel_io_error_is_not_an_acknowledgement(preview_tree, m
         await reopened.close()
 
 
+@pytest.mark.parametrize(
+    "fault, failures, attempts",
+    [(errno.EAGAIN, 1, 2), (errno.EAGAIN, 3, 3), (errno.EIO, 1, 1)],
+)
+async def test_preview_root_stat_after_progress(
+    preview_tree, monkeypatch, caplog, fault, failures, attempts
+):
+    root, before = preview_tree
+    service = await RetentionService.open(root)
+    real_stat = os.stat
+    reads = []
+
+    def inject(name, *args, **kwargs):
+        if (
+            name in ("s0", "s1", "s2")
+            and kwargs.get("dir_fd") is not None
+            and service._progress.completed
+            and service._progress.key(name) not in service._progress.completed
+            and service._cursor.session is None
+            and (not reads or reads[0][0] == name)
+        ):
+            reads.append((name, service._cursor.root_cookie))
+            if len(reads) <= failures:
+                raise OSError(fault, "private detail")
+        return real_stat(name, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "stat", inject)
+            admitted = await service.preview("30d")
+            await finish(service)
+        status = service.status(admitted["id"])
+        saved = _assert_preview_only_checkpoint(root, before)
+        assert len(reads) == attempts and len(set(reads)) == 1
+        assert _preview_identity(saved) == _preview_identity(admitted)
+        if attempts > failures:
+            assert saved["state"] == status["state"] == "ready"
+            assert status["report"]["files"] == 75
+            assert status["report"]["retained"] == 9
+        else:
+            assert saved["state"] == status["state"] == "failed"
+            assert service._cursor.root_cookie == reads[0][1]
+            assert f"stage=scan errno={fault}" in caplog.text
+            assert "private detail" not in caplog.text + status["error"]
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize(
+    "stage, method",
+    [("validation", "_validate_preview"), ("periodic_checkpoint", "_checkpoint_preview")],
+)
+async def test_primary_preview_failure_stage(
+    preview_tree, monkeypatch, caplog, stage, method
+):
+    root, before = preview_tree
+    service = await RetentionService.open(root)
+
+    def fail():
+        raise BlockingIOError(errno.EAGAIN, "private detail")
+
+    try:
+        monkeypatch.setattr(retention_service, "PREVIEW_CHECKPOINT_SECONDS", 0)
+        monkeypatch.setattr(service, method, fail)
+        await service.preview("30d")
+        await finish(service)
+        assert _assert_preview_only_checkpoint(root, before)["state"] == "failed"
+        assert f"stage={stage} errno={errno.EAGAIN}" in caplog.text
+        assert "private detail" not in caplog.text
+    finally:
+        await service.close()
+
+
 async def test_preview_ready_checkpoint_retries_transient_eagain(
     preview_tree, monkeypatch, caplog
 ):
