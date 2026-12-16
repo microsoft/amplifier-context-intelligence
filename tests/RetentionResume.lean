@@ -138,6 +138,41 @@ theorem legacy_interrupted {j t m a b} (legacy : a.disk = .legacy)
     cases e <;> simp_all [boot, claim]
     rw [← legacy, ← idle]
 
+/- One replica, successive lifetimes. A stable ordered inventory with a retained
+prefix is a counterexample to restart-from-zero. Each budget counts whole units
+that fit after recovery overhead. For saved progress, assume a durable logical
+frontier (not a directory offset), advanced only after settling each unit.
+Zero budgets include crashes before commit. This does not construct the index. -/
+def replay (total : Nat) : List Nat → Bool
+  | [] => decide (total = 0)
+  | b :: rest => decide (total ≤ b) || replay total rest
+
+def remaining (n : Nat) : List Nat → Nat
+  | [] => n
+  | b :: rest => remaining (n - b) rest
+
+theorem replay_starves (n : Nat) (pos : 0 < n) (runs : List Nat)
+    (short : ∀ b ∈ runs, b < n) : replay n runs = false := by
+  induction runs with
+  | nil => simp [replay, Nat.ne_of_gt pos]
+  | cons b bs ih =>
+    have h := short b (by simp)
+    simp [replay, Nat.not_le.mpr h, ih (fun x hx => short x (by simp [hx]))]
+
+theorem durable_progress (runs : List Nat) (n : Nat) :
+    remaining n runs = n - runs.sum := by
+  induction runs generalizing n with
+  | nil => simp [remaining]
+  | cons b bs ih => simp [remaining, ih, Nat.sub_sub]
+
+theorem single_replica_gap (n : Nat) (runs : List Nat) (pos : 0 < n)
+    (short : ∀ b ∈ runs, b < n) (enough : n ≤ runs.sum) :
+    replay n runs = false ∧ remaining n runs = 0 := by
+  exact ⟨replay_starves n pos runs short, by rw [durable_progress]; omega⟩
+
+example : replay 30 [12, 0, 12, 6] = false ∧ remaining 30 [12, 0, 12, 6] = 0 := by decide
+
+#print axioms single_replica_gap
 #print axioms arbitrary_crashes
 #print axioms legacy_interrupted
 #print axioms exact_recovery
