@@ -74,3 +74,41 @@ reaches `/status` on the same volume without removing or changing the checkpoint
 Check the abstract crash/space and startup model with
 `lean tests/RetentionCheckpoint.lean` (Lean 4.8.0, no extra packages). The model
 does not prove Python, filesystem behavior, or an end-to-end restart time.
+
+## RET-2 — Proposed replacement for RET-1 restart policy (review only)
+
+**Design decision (2026-12-16):** The requester approved resuming explicitly
+confirmed **new-format** jobs after restart. This decision does not replace
+repository review or authorize a runtime change.
+RET-1 remains active pending adoption and the evidence below. Keep RET-1's
+preview isolation, deadlines, compatibility and checkpoint size limits.
+Restart is not cancellation. Requiring a whole scan or apply within one
+replica lifetime can prevent reclamation indefinitely.
+
+- Commit progress and accounting together for bounded logical units, including
+  inventory construction and large single sessions. Never trust directory
+  offsets after remount. Retry transient faults without counting partial work
+  twice. Progress requires finite work and enough productive intervals before
+  the original deadline, not an uninterrupted replica.
+- Only an explicit authorized start within 15 minutes of READY may commit
+  approval. Before acknowledging or deleting, durably bind the job, cutoff,
+  volume and inventory generation. Resume only that unfinished operation under
+  exclusive ownership, even after READY expires. Never upgrade legacy jobs;
+  interruption and all terminal decisions are final. Ambiguity, stale approval,
+  incompatible rollback or uncertain ownership blocks maintenance only.
+- Reconcile ledger intent, unlink and settlement against the same physical
+  generation. Preserve replacements. Fence cancellation before admitting more
+  work. Bound inventory space separately and reserve checkpoint headroom;
+  ENOSPC must not advance progress or imply success.
+- One background worker performs all recovery, outside readiness. Bound batches,
+  release leases between them and back off under foreground demand. Require
+  fair admission under sustained traffic with spare capacity.
+
+**Review gates:** Demonstrate repeated process kills before/after each durable
+transition, remount reordering, replacement, cancellation and downgrade/re-upgrade
+on disposable storage. Compare with uninterrupted results. Block each recovery
+stage and exercise health, ingestion and queries before release. Compare boot
+and foreground latency and throughput with a no-recovery baseline under load.
+`lean tests/RetentionResume.lean` checks an abstract protocol, not the inventory,
+scheduler, storage guarantees or latency. Require evidence for those separately
+before adopting this proposal and updating the operator and contributor rules.
