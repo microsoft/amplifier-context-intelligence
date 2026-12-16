@@ -3,7 +3,8 @@
 These are the boundaries behind the [product vision](VISION.md). ING-1
 and READ-1 cover ingestion and access. RST-1 applies throughout recovery.
 RET-2 is the approved product direction for new jobs. RET-1 describes the
-existing implementation and legacy compatibility, not the goal for new jobs.
+implemented preview recovery and legacy compatibility. RET-2's confirmed-deletion
+recovery remains model only, not current runtime behavior.
 For deployed behavior consult the release documentation.
 
 ## ING-1 — Acceptance transfers responsibility
@@ -65,6 +66,13 @@ doesn't take down `/status`. The graceful shutdown regression checks that no
 extra checkpoint is written. The blocked-reader test also writes and reads a
 new blob before releasing the reader. A denial confined to an optional
 checkpoint must not stop ordinary writes when expiry can still be checked.
+`tests/test_retention_foreground.py` adds blocked read/decode cases and three
+alternating no-recovery/active-recovery load pairs. Health, status, authenticated
+event admission, queue-to-blob readback and queries must finish before blocked
+recovery is released; active scans must make progress during foreground load.
+Compare startup, foreground p95/max and throughput against the baseline using
+the test's explicit local regression budgets. These are in-process ASGI tests
+with disposable storage and graph doubles, not deployment or production SLAs.
 
 If the **expiry ledger itself** is inaccessible or untrustworthy, HTTP startup and durable
 event admission do not wait for it (the single-writer lock, identity store and
@@ -90,29 +98,90 @@ storage and compatibility limits.
 On a supported, persistent volume with one checkpoint writer per canonical
 blob root, a valid unconfirmed checkpoint resumes the same UUID, cutoff, and
 original scan deadline. Recovered `ready` state retains its original expiry.
-Neither recovery nor expiry authorizes deletion. Legacy confirmed jobs
-stay interrupted after restart. A preview is a live estimate: remount and crash
-recovery may replay work after the last committed checkpoint.
+Neither recovery nor expiry authorizes deletion. All unfinished confirmed jobs
+still become `interrupted` after restart. This is a current implementation limit,
+not the RET-2 goal. A preview is a live estimate, not an immutable snapshot or
+apply manifest; apply still rescans with fresh fingerprint checks.
 
-Unconfirmed jobs use `current-preview.json`. Preview and cancellation never
+New unconfirmed jobs use protocol 3: `current-preview.json` plus the private
+`preview-inventory.sqlite3`. The inventory deduplicates logical session/file
+names, including partial progress within a large session. A transaction commits
+names, counters, scan-window count, EOF and activity together. File keys belong
+only to the one active session, without repeating the session name in every row.
+At session EOF, durable cleanup state fences discovery while batches of at most
+512 file rows are reclaimed. The last cleanup transaction also commits the
+completed-session marker; recovery cannot re-enter a partly reclaimed session.
+Public progress advances only after commit succeeds. Recovery can
+restore inventory progress ahead of the last JSON checkpoint; terminal JSON
+decisions and confirmation precedence remain authoritative.
+
+Every process replacement discards both root and session directory offsets,
+even on the same mount. Completed sessions are skipped by name; unfinished
+sessions re-enumerate and skip committed file names without recounting them.
+Progress requires finite work, enumeration eventually reaching **unseen** names,
+sufficient productive time before the original 96-hour scan deadline, and a
+completed EOF traversal before READY. Arbitrarily many short runs seeing the
+same prefix cannot establish discovery or completion.
+
+Recovery requires a supported preview and inventory protocol, matching UUID,
+root, cutoff, start and deadline, nonregressing counters, exclusive maintenance
+ownership, and valid activity in trusted UTC:
+`0 <= last_started_at <= last_active_at <= now <= last_active_at + 168h`.
+Exactly seven days qualifies; missing, future or stale activity blocks recovery.
+Successful recovery commits both activity anchors before admitting work;
+committed discovery/progress advances activity, but reads, failed attempts and
+boot alone do not. These anchors never extend the original scan deadline or
+15-minute READY expiry; the 96-hour deadline normally expires first. Cancelled,
+failed and interrupted previews never revive. An inventory validation or
+recovery-commit failure leaves maintenance unavailable; it is not an absent job
+or permission to replace the preview.
+
+Only transient `EAGAIN`/`EWOULDBLOCK` or SQLite busy/locked units that have rolled
+back may retry (at most three attempts). An uncertain commit is not replayed.
+Legacy protocol-2 previews retain their old path without opening or being
+upgraded to the inventory: a changed mount can reset partial-session accounting.
+The new cumulative guarantee applies to protocol 3, not retroactively to v2.
+
+Preview and cancellation never
 replace the previous release's v1 confirmed snapshot in `current-job.json`.
-Only acknowledged cancellation or a durable confirmation supersedes a ready
-preview. On recovery, same-ID confirmed state always takes precedence; a
+Durable cancellation or confirmation prevents preview resurrection. On recovery,
+same-ID confirmed state always takes precedence; a
 change to the confirmed file since preview admission also supersedes the
 preview. An older server that makes no durable change cannot be detected.
 A lone v2 checkpoint from the prerelease is validated before background
 recovery moves it out of the legacy slot.
 
-The service writes at most four checkpoint names per root: the committed
+The service writes at most four JSON checkpoint names per root: the committed
 preview and staging files are capped at 1 MiB each, and the committed
 confirmed and staging files at 64 KiB each. Staging records are never
-recovered. This bounds live logical checkpoint contents written by this
-version, not filesystem metadata, provider-held snapshots, or disk use by the
-rest of the server. The deadline assumes a correct clock across replicas.
-Checkpoint durability depends on atomic replacement and synchronization.
+recovered. Separately, the preview inventory database is capped at 2 GiB
+with a rollback-journal safety bound of 2 GiB + 16 MiB and a 16 KiB serialized state
+limit. Each inventory transaction requires available space for the current
+database size plus 16 MiB for journal/batch/JSON headroom. This is a conservative
+preflight, not a reservation against concurrent disk use. Compaction reuses
+SQLite pages, not necessarily filesystem bytes: capacity depends on session
+count, unfinished-session file count, name lengths and database high-water size,
+not just total files ever scanned. A single oversized unfinished session can
+still exhaust the cap. Exhaustion fails maintenance without certifying progress
+or discarding deduplication state. These bounds exclude the expiry ledger,
+filesystem metadata, provider-held snapshots and the rest of the server.
+Durability depends on the documented filesystem semantics and a correct clock
+across replicas.
 
-**Acceptance:** Run the subprocess crash, remount, deadline, and snapshot
-checks in `tests/test_online_retention.py`. With the previous release commit
+**Compatibility:** Preview protocol 3, inventory schema 2 and the public job's
+version 1 are distinct from the server release number. Unknown protocols are
+not rewritten. A v2-only reader cannot resume a v3 preview. Release 6.13.0 ignores
+the separate preview files; reaching `/status` after rollback proves neither
+same-job continuation nor safe apply. A supported reader returning after rollback
+must revalidate all gates and confirmed-file precedence. Preserve the entire
+private metadata directory and SQLite sidecars; never clear them to unblock a job.
+
+**Acceptance:** Run `tests/test_preview_inventory.py` for cumulative short-lived
+replacements (including a single large session), reordered enumeration, successive
+SIGKILLs, crash cuts around commit/EOF/READY, rollback/retry, capacity/headroom,
+activity boundaries, invalid state and v2 compatibility. Retain the subprocess
+crash, remount, deadline, and snapshot checks in `tests/test_online_retention.py`
+and RST-1's foreground checks. With the previous release commit
 present in the checkout's Git history, run
 `uv run pytest tests/integration/test_retention_rollback.py`. It starts an
 unconfirmed preview on the new build, stops it, and verifies release 6.13.0
@@ -126,10 +195,11 @@ does not prove Python, filesystem behavior, or an end-to-end restart time.
 **Design decision (2026-12-16):** The requester approved resuming explicitly
 confirmed **new-format** jobs after restart. This decision does not replace
 repository review or authorize a runtime change.
-**Delivery gap:** The runtime still follows RET-1. The target is to resume
-eligible previews and durably confirmed, started deletions automatically
-after each restart without a second confirmation. Keep RET-1's
-preview isolation, deadlines, compatibility and checkpoint size limits.
+**Delivery boundary:** Protocol-3 unconfirmed-preview recovery implements the
+discovery/accounting portion described in RET-1. Automatic resumption of durably
+confirmed, started deletions is still **model only**. That remaining target
+requires no second confirmation after each eligible restart. Keep RET-1's
+preview isolation, deadlines, compatibility and separate checkpoint/inventory limits.
 Restart is not cancellation. Requiring a whole scan or apply within one
 replica lifetime can prevent reclamation indefinitely.
 
@@ -174,12 +244,13 @@ then again six days after that successful recovery, if otherwise eligible.
 A boot that only reads the record on day six leaves the job too old on day
 twelve. Under RET-1 neither restart resumes confirmed work.
 
-**Before implementation:** Model discovery, approval, settlement and scheduling
-together in Lean. Check whether repeated short runs can discover new entries
-even when a remount presents the same directory prefix. Deduplication alone
-does not establish progress. State the required enumeration, clock and storage
-guarantees; revise the design if they cannot be supported. Inventory layout
-and batch tuning remain open.
+**Model and its limits:** `tests/RetentionResume.lean` combines discovery, approval,
+settlement and scheduling. Its prefix-starvation counterexample shows why durable
+deduplication alone cannot guarantee discovery across repeated identical short
+prefixes. Progress is conditional on fair discovery of unseen names, fair
+processing, finite work, enough productive time and a committed EOF traversal.
+The model's physical-generation and approved-deletion transitions do not establish
+Python refinement or change runtime approval/restart semantics.
 
 **Before adoption:** Demonstrate repeated process kills before/after each durable
 transition, remount reordering, replacement, cancellation and downgrade/re-upgrade

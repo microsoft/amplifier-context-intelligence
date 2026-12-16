@@ -41,7 +41,7 @@ Redirects and ambient HTTP proxies are not used.
 1. Save the UUID printed by the preview command and check it with `prune-status`.
    The CLI polls for up to 120 seconds; this does not stop the server scan. While
    it is `previewing`, counts are provisional. Only a `ready` result can be
-   confirmed. Preview writes a bounded job checkpoint, but does not read or
+   confirmed. Preview writes bounded private progress metadata, but does not read or
    delete blob payloads, write the expiry ledger, or touch graph or queue state.
 2. Read the **live estimate**, not an immutable file manifest. The server freezes
    the cutoff and preview start time. Apply rescans that cutoff; new, replaced,
@@ -79,12 +79,39 @@ without restarting ingestion.
 
 A saved `previewing` job retains its UUID, cutoff and original 96-hour scan
 deadline; a saved `ready` job retains its original 15-minute confirmation expiry.
-On the same mounted filesystem, scanning resumes from the last checkpoint. If
-the filesystem mount identity changed, the old scan cursor is discarded and the
-estimate is rebuilt; scan-window counts can reset and `recovered_sessions`
-reports carried-forward completed sessions. Downtime does not extend either
-window. A durably `failed` or `interrupted` preview is not automatically resumed.
-Use the live status to distinguish resumed progress from a terminal result.
+New previews use **protocol 3**, with `current-preview.json` and the separate
+private `preview-inventory.sqlite3` under `root/.ci-blob-retention/`. The inventory
+records session/file names and cumulative observations, not payloads or permission
+to delete. It preserves partial progress even within one large session.
+Every replacement discards directory offsets, **including on the same mount**,
+then skips committed names without counting them again. Counts and scan windows
+may be recovered from an inventory commit newer than the JSON checkpoint.
+At session EOF, checkpointed cleanup reclaims at most 512 per-file rows per
+transaction before admitting another session. A crash during cleanup resumes
+cleanup, not discovery; after it finishes only a completed-session marker remains.
+READY requires a completed traversal, not merely a repeated count.
+
+Recovery also requires supported formats, matching job/scope, nonregressing
+counters, and valid activity anchors in trusted UTC:
+`last_started_at <= last_active_at <= now <= last_active_at + 168h`.
+Exactly seven days qualifies. Only committed progress or a successful recovery
+transaction refreshes activity; a read, failed recovery or boot alone does not.
+The original 96-hour deadline and READY expiry still apply and are never renewed
+by this seven-day gate. Missing/future activity, corrupt/incompatible state or an
+uncertain recovery write leaves pruning unavailable, not an empty job slot.
+A durably `failed`, `interrupted` or `cancelled` preview is not automatically
+resumed. Keep checking the exact UUID; inspect the recovery diagnostic on `503`.
+
+Existing **protocol-2** previews stay on their legacy path without an inventory
+upgrade: same-mount recovery uses their saved cursor, while changed-mount recovery
+rebuilds the estimate from completed sessions. Their scan-window counts can reset;
+`recovered_sessions` describes carried-forward completed sessions on that path,
+not v3 inventory progress.
+
+Recovery needs enough productive time and enumeration that eventually reaches
+unseen names before the original deadline. Repeated short lifetimes seeing only
+the same directory prefix cannot guarantee completion, even with deduplication.
+Concurrent filesystem changes also make counts estimates, not a snapshot.
 
 Graceful shutdown does not add a final preview checkpoint, and in-flight
 filesystem work can delay shutdown. A `404` is **not** proof of completion: the
@@ -126,17 +153,89 @@ private expiry directory **before** deletion. That durable confirmation
 supersedes the unconfirmed preview; apply checkpoints between batches.
 Journal-before-unlink and pinned-directory fsync-before-completion preserve
 expiry durability. On restart, an unfinished confirmed snapshot becomes
-`interrupted`; deletion **never** resumes automatically. Request and confirm a
-new preview to recover eligible pending records. Shutdown rejects new jobs,
+`interrupted`; this implementation does **not** automatically resume confirmed
+deletion. Request and confirm a new preview to recover eligible pending records.
+Automatic continuation of eligible, durably approved deletions is the
+[RET-2 design](../CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs),
+still model only; preview protocol 3 does not enable it. Shutdown rejects new jobs,
 finishes an admitted batch, quiesces drainers, waits for actual filesystem
 operations/maintenance-thread exit, and only then releases the lifetime flock.
-The state volume must survive a server restart or replacement. A binary that
-predates preview checkpointing cannot read the new preview snapshot format;
-account for the snapshot in any rollback plan. Do not delete the expiry ledger
-to clear a preview.
+The state volume must survive a server restart or replacement.
 The online API does not schedule itself or restart ingestion. Graph/session and
 queue state are never pruned. Nightly scheduling is a separate, explicit opt-in
 client command described below.
+
+#### Preview inventory capacity and support
+
+The inventory uses SQLite DELETE rollback journaling with `synchronous=FULL`.
+Its database cap is **2 GiB**, its rollback-journal safety bound is **2 GiB + 16 MiB**,
+and serialized state is limited to **16 KiB**. Before a transaction it requires
+available space for a full current-database-sized journal plus **16 MiB** of
+batch/JSON headroom. This free-space check is not a reservation against other
+writers. JSON preview/staging files remain capped at 1 MiB each; confirmed
+snapshot/staging files remain capped at 64 KiB each. The expiry ledger is separate.
+
+Completed-session compaction lets later sessions reuse database pages; it does
+not promise that the database file shrinks or that every multi-million-file tree
+fits. Capacity depends on session count, file/name sizes in unfinished sessions,
+and SQLite high-water usage. One unusually large unfinished session can still
+hit the cap. Disk-full or size-limit failure stops maintenance rather than
+discarding names, advancing counters or publishing READY.
+
+Transient inventory faults (`EAGAIN`/`EWOULDBLOCK`, SQLite busy/locked) allow at
+most three attempts and retries only after rollback. A commit/fsync outcome that is uncertain
+is not replayed automatically. This differs from retrying a read-only `stat`.
+For support, retain the exact UUID, server build, last observed state, frozen
+cutoff/deadline/expiry and sanitized stage/errno diagnostics. A terminal failure
+and a failed startup recovery (`503`) are different outcomes. Restore storage
+access/capacity through the responsible operator; the checkpoint-read retry
+linked above does not retry a failed decode, inventory rewrite or uncertain commit.
+Do not edit JSON, vacuum/repair SQLite in place, or remove private metadata to
+force continuation. Preserve a consistent copy of the **whole** metadata directory,
+including any SQLite journal, through the approved backup/quiescence procedure;
+copying the database alone while it is active is not a recovery point.
+
+#### Preview upgrade and rollback
+
+Preview protocol 3, inventory schema 2 and the public job's `version: 1` are not
+server release numbers. The current reader still understands v2 previews but does
+not silently migrate them. A v2-only reader cannot resume a v3 preview; an unknown
+format must not be rewritten. Release 6.13.0 ignores the separate unconfirmed
+preview files. Its ability to start and answer `/status` on the volume is rollback
+availability evidence, **not** proof that it understands or resumed the preview.
+
+Keep preview, inventory and confirmed state together during rollback. A durable
+confirmation for the same UUID, or a changed confirmed snapshot from an older
+server, supersedes a stale preview on re-upgrade. An older server that leaves no
+durable change cannot be detected. Returning to a supported reader must pass
+all original expiry/deadline, activity, identity and precedence checks; rollback
+does not reset any window. Never delete the expiry ledger or inventory to clear
+a preview, and never infer deletion approval from an inventory.
+
+#### Disposable recovery verification
+
+From a development checkout with its test dependencies installed:
+
+```bash
+uv run pytest tests/test_preview_inventory.py tests/test_online_retention.py -q
+uv run pytest tests/test_retention_foreground.py -q -s
+uv run pytest tests/integration/test_retention_rollback.py -q
+lean tests/RetentionCheckpoint.lean
+lean tests/RetentionResume.lean
+```
+
+Inventory tests cover cumulative short-lived and SIGKILL replacements, reordered
+enumeration, a large single session, transaction/EOF/READY crash cuts, retry after
+rollback, limits/headroom, rolling activity boundaries and v2 compatibility.
+Foreground tests block read/decode while health, authenticated ingestion,
+queue-to-blob readback and queries finish, then compare three alternating
+no-recovery/active-recovery load pairs. Keep p95/max latency and throughput
+measurements with the reviewed build; a passing health probe alone is insufficient.
+These ASGI tests use disposable local storage and graph doubles, not real Neo4j
+throughput, transport, Azure Files qualification or deployment startup. The
+rollback test needs its pinned previous-release commit in local Git history.
+Lean checks abstract assumptions/transitions, not Python refinement or filesystem
+guarantees; its confirmed-deletion recovery remains design only.
 
 ### Nightly online pruning — explicit unattended opt-in
 

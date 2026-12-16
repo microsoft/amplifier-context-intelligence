@@ -10,7 +10,7 @@ Project the ledger onto one arbitrary eligible physical generation. pending is
 committed before unlink; absent includes a crash before ledger reconciliation.
 Unlink requires a fresh identity check under exclusion. No recreation of that
 generation, no external writers. Actual enumeration may replay from the start.
-The progress argument separately abstracts a finite stable pass, not a promise
+The inner progress argument separately abstracts a finite stable pass, not a promise
 of termination under churn, hung storage, starvation or perpetual crashes.
 -/
 import Lean
@@ -251,4 +251,501 @@ example : replay 30 [12, 0, 12, 6] = false ∧ remaining 30 [12, 0, 12, 6] = 0 :
 #print axioms terminal_absorbs
 #print axioms can_finish
 #print axioms enough_commits
+
+/- Combined RET-2 DESIGN model; not a change to RET-1 runtime authorization.
+
+Unlike the inner debt calculation, this model includes discovery. `names` is a
+durable inventory of logical session names; `cursor` is ONLY a volatile root
+enumerator. Every open starts again, may use a different order, and must cover a
+finite stable root if allowed to finish. Crashes discard the cursor, not names.
+`scanned` contains bounded logical units (session, slot, physical generation),
+so no step requires a whole large session to fit in one replica lifetime.
+Accounting is the cardinality of these deduplicated committed lists, never an
+independently advanced counter. A concrete index must additionally establish
+complete per-session discovery; there is no trusted directory offset here.
+
+ASSUMPTIONS, not conclusions:
+* A finite stable enumeration/candidate universe, or an equivalent snapshot
+  boundary. A completed enumeration includes every name in that universe.
+* Enough productive time to reach unseen entries AND commit them before the
+  ORIGINAL scan deadline. Arbitrarily many short identical prefixes are NOT
+  fair discovery. Persisting names and fair CPU admission alone cannot fix this.
+* Fair discovery and processing at bounded units, with spare capacity, finite
+  I/O, sufficient inventory space and reserved checkpoint headroom. Each lease
+  ends at a step; one worker is modeled, not a parallel recovery executor.
+* Trusted nondecreasing UTC across replicas, cooperative exclusive ownership,
+  non-reused physical generations, and atomic durable commits of progress plus
+  accounting. Staging, blocked I/O, failed/ENOSPC writes and precommit crashes
+  earn no progress. Uncertain post-replace/fsync outcomes must be revalidated;
+  they are not a successful commit or permission to acknowledge.
+
+Theorems concern this transition system, NOT Python refinement, filesystem
+enumeration fairness, bytes consumed by an index, latency, or production safety.
+In particular `fair_progress` is conditional, not an unconditional termination
+claim. RST-1 has a noninterference argument, not a wall-clock bound.
+-/
+namespace Combined
+
+structure Scope where
+  uuid : Nat
+  volume : Nat
+  cutoff : Nat
+  scanDeadline : Nat
+  inventoryGeneration : Nat
+  deriving DecidableEq
+
+structure Key where
+  session : Nat
+  slot : Nat
+  generation : Nat
+  mtime : Nat
+  deriving DecidableEq
+
+structure Approval where
+  scope : Scope
+  readyAt : Nat
+  expires : Nat
+  confirmedAt : Nat
+  deriving DecidableEq
+
+inductive Phase where
+  | scanning | ready | approved | cancelled | completed | legacy | invalid
+  deriving DecidableEq
+
+structure Durable where
+  scope : Scope
+  protocol : Nat
+  valid : Bool
+  phase : Phase
+  lastActive : Option Nat
+  lastStarted : Option Nat
+  readyAt : Nat
+  expires : Nat
+  approval : Option Approval
+  names : List Nat
+  rootComplete : Bool
+  scanned : List Key
+  intent : List Key
+  settled : List Key
+
+structure Runtime where
+  disk : Durable
+  now : Nat
+  owner : Bool
+  cursor : Option (List Nat)
+  httpReady : Bool
+  foreground : Nat
+  physical : Nat → Nat → Option Nat
+
+structure Environment where
+  root : List Nat
+  units : List Key
+  supported : List Nat
+  nameCap : Nat
+  trustedClock : Bool
+  exclusive : Bool
+
+def add [DecidableEq α] (x : α) (xs : List α) : List α :=
+  if x ∈ xs then xs else x :: xs
+
+@[simp] theorem mem_add [DecidableEq α] (x y : α) (xs : List α) :
+    x ∈ add y xs ↔ x = y ∨ x ∈ xs := by
+  by_cases h : y ∈ xs
+  · rw [add, if_pos h]
+    constructor
+    · exact Or.inr
+    · rintro (rfl | hx)
+      · exact h
+      · exact hx
+  · simp [add, h]
+
+def touch (d : Durable) (now : Nat) : Durable := {d with lastActive := some now}
+
+def crash (s : Runtime) : Runtime :=
+  {s with owner := false, cursor := none, httpReady := false}
+
+def approvalValid (d : Durable) : Prop :=
+  ∃ a, d.approval = some a ∧ a.scope = d.scope ∧
+    a.readyAt = d.readyAt ∧ a.expires = d.expires ∧
+    a.expires = a.readyAt + 900 ∧
+    a.readyAt ≤ a.confirmedAt ∧ a.confirmedAt < a.expires
+
+def recoverablePhase (s : Runtime) : Prop :=
+  (s.disk.phase = .scanning ∧ s.now < s.disk.scope.scanDeadline) ∨
+  (s.disk.phase = .ready ∧ s.now < s.disk.expires) ∨
+  (s.disk.phase = .approved ∧ approvalValid s.disk)
+
+def gate (e : Environment) (s : Runtime) : Prop :=
+  s.owner = false ∧ e.exclusive = true ∧ e.trustedClock = true ∧
+  s.disk.valid = true ∧ s.disk.protocol ∈ e.supported ∧
+  (∃ a, s.disk.lastActive = some a ∧ a ≤ s.now ∧ s.now ≤ a + week) ∧
+  recoverablePhase s
+
+def working (s : Runtime) : Prop := s.owner = true
+
+-- One successful recovery transaction records BOTH timestamps before work.
+def recovered (s : Runtime) : Runtime :=
+  {s with
+    disk := {touch s.disk s.now with lastStarted := some s.now},
+    owner := true, cursor := none}
+
+def scanOpen (s : Runtime) : Prop :=
+  working s ∧ s.disk.phase = .scanning ∧ s.now < s.disk.scope.scanDeadline
+
+def applyOpen (s : Runtime) : Prop :=
+  working s ∧ s.disk.phase = .approved ∧ approvalValid s.disk
+
+def allScanned (e : Environment) (s : Runtime) : Prop :=
+  s.disk.rootComplete = true ∧ (∀ n ∈ e.root, n ∈ s.disk.names) ∧
+    ∀ k ∈ e.units, k ∈ s.disk.scanned
+
+def allSettled (e : Environment) (s : Runtime) : Prop :=
+  ∀ k ∈ e.units, k ∈ s.disk.settled
+
+-- Every constructor is a serialized, bounded scheduling opportunity. The
+-- no-op explicitly includes blocked recovery/read/stage/fault/yield: such an
+-- attempt cannot refresh activity or advance the cursor/accounting.
+inductive Transition (e : Environment) : Runtime → Runtime → Prop where
+  | wait (s) : Transition e s s
+  | crash (s) : Transition e s (crash s)
+  | coreReady (s) : Transition e s {s with httpReady := true}
+  | foreground (s) (ready : s.httpReady = true) :
+      Transition e s {s with foreground := s.foreground + 1}
+  | tick (s) (t) (ordered : s.now ≤ t) : Transition e s {s with now := t}
+  | replace (s) (session slot generation) :
+      Transition e s {s with physical := fun n f =>
+        if n = session ∧ f = slot then some generation else s.physical n f}
+  | recover (s) (allowed : gate e s) : Transition e s (recovered s)
+  | openRoot (s) (order : List Nat) (enabled : scanOpen s)
+      (idle : s.cursor = none) (sameRoot : ∀ n, n ∈ e.root ↔ n ∈ order) :
+      Transition e s {s with cursor := some order}
+  | discover (s) (n rest) (enabled : scanOpen s) (head : s.cursor = some (n :: rest))
+      (newName : n ∉ s.disk.names)
+      (space : (add n s.disk.names).length ≤ e.nameCap) :
+      Transition e s {s with
+        disk := touch {s.disk with names := add n s.disk.names} s.now,
+        cursor := some rest}
+  | skipKnown (s) (n rest) (enabled : scanOpen s)
+      (head : s.cursor = some (n :: rest)) (known : n ∈ s.disk.names) :
+      Transition e s {s with cursor := some rest}
+  | endRoot (s) (enabled : scanOpen s) (atEnd : s.cursor = some [])
+      (firstComplete : s.disk.rootComplete = false) :
+      Transition e s {s with
+        disk := touch {s.disk with rootComplete := true} s.now,
+        cursor := none}
+  | scanUnit (s) (k) (enabled : scanOpen s)
+      (discovered : k.session ∈ s.disk.names) (inScope : k ∈ e.units)
+      (newUnit : k ∉ s.disk.scanned) :
+      Transition e s {s with
+        disk := touch {s.disk with scanned := add k s.disk.scanned} s.now}
+  | publishReady (s) (enabled : scanOpen s) (done : allScanned e s) :
+      Transition e s {s with disk := touch {s.disk with phase := .ready, readyAt := s.now, expires := s.now + 900} s.now}
+  | approve (s) (owned : working s) (ready : s.disk.phase = .ready)
+      (window : s.disk.expires = s.disk.readyAt + 900)
+      (begun : s.disk.readyAt ≤ s.now) (inTime : s.now < s.disk.expires)
+      (authorized : Bool) (explicitAdmin : authorized = true) :
+      Transition e s {s with disk := touch {s.disk with
+        phase := .approved,
+        approval := some ⟨s.disk.scope, s.disk.readyAt, s.disk.expires, s.now⟩} s.now}
+  | mark (s) (k) (enabled : applyOpen s) (scanned : k ∈ s.disk.scanned)
+      (old : k.mtime < s.disk.scope.cutoff) (newIntent : k ∉ s.disk.intent) :
+      Transition e s {s with
+        disk := touch {s.disk with intent := add k s.disk.intent} s.now}
+  | unlink (s) (k) (enabled : applyOpen s) (intent : k ∈ s.disk.intent)
+      (old : k.mtime < s.disk.scope.cutoff)
+      (same : s.physical k.session k.slot = some k.generation) :
+      -- Physical unlink and durable settlement are NOT one transaction.
+      -- Crash here preserves intent and physical absence, but no new count.
+      Transition e s {s with physical := fun n f =>
+          if n = k.session ∧ f = k.slot then none else s.physical n f}
+  | settle (s) (k) (enabled : applyOpen s) (intent : k ∈ s.disk.intent)
+      (absent : s.physical k.session k.slot ≠ some k.generation)
+      (unsettled : k ∉ s.disk.settled) :
+      Transition e s {s with
+        disk := touch {s.disk with settled := add k s.disk.settled} s.now}
+  | keepYoung (s) (k) (enabled : applyOpen s) (scanned : k ∈ s.disk.scanned)
+      (young : s.disk.scope.cutoff ≤ k.mtime) (unsettled : k ∉ s.disk.settled) :
+      Transition e s {s with
+        disk := touch {s.disk with settled := add k s.disk.settled} s.now}
+  -- Ownership here includes draining admitted I/O before the durable fence.
+  | cancel (s) (owned : working s)
+      (unfinished : s.disk.phase = .scanning ∨ s.disk.phase = .ready ∨
+        s.disk.phase = .approved) :
+      Transition e s {s with
+        disk := touch {s.disk with phase := .cancelled} s.now,
+        owner := false, cursor := none}
+  | complete (s) (enabled : applyOpen s) (done : allSettled e s) :
+      Transition e s {s with
+        disk := touch {s.disk with phase := .completed} s.now,
+        owner := false, cursor := none}
+
+-- Crash cuts exist before/after discovery, scan, approval, intent, unlink,
+-- settlement, recovery refresh, cancellation and final completion alike.
+theorem every_commit_has_both_crash_cuts {e a b} (_h : Transition e a b) :
+    Transition e a (crash a) ∧ Transition e b (crash b) :=
+  ⟨.crash _, .crash _⟩
+
+theorem crash_retains_inventory_and_approval (s : Runtime) :
+    (crash s).disk = s.disk ∧ (crash s).cursor = none := ⟨rfl, rfl⟩
+
+theorem frozen_scope {e a b} (h : Transition e a b) :
+    b.disk.scope = a.disk.scope := by cases h <;> rfl
+
+theorem recovery_refreshes_only_activity (s : Runtime) :
+    (recovered s).disk.lastActive = some s.now ∧
+    (recovered s).disk.lastStarted = some s.now ∧
+    (recovered s).disk.scope = s.disk.scope ∧
+    (recovered s).disk.expires = s.disk.expires ∧
+    (recovered s).disk.approval = s.disk.approval := ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+-- Missing/future/untrusted/unsupported activity cannot claim a worker.
+theorem gated_recovery {e s} (h : gate e s) :
+    e.trustedClock = true ∧ s.disk.protocol ∈ e.supported ∧
+      ∃ a, s.disk.lastActive = some a ∧ a ≤ s.now ∧ s.now ≤ a + week :=
+  ⟨h.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.1⟩
+
+-- Apply eligibility is independent of READY expiry after the initial approval.
+-- This is RET-2 design only. A successful recovery refresh is a new rolling
+-- anchor; a wait/read/failure/crash is not. No original deadline is modified.
+theorem approved_recovery_rolls_anchor {e s later} (first : gate e s)
+    (approved : s.disk.phase = .approved) (approval : approvalValid s.disk)
+    (ordered : s.now ≤ later) (recent : later ≤ s.now + week) :
+    gate e {crash (recovered s) with now := later} := by
+  obtain ⟨_, exclusive, trusted, valid, supported, _, _⟩ := first
+  exact ⟨rfl, exclusive, trusted, valid, supported,
+    ⟨s.now, rfl, ordered, recent⟩, Or.inr (Or.inr ⟨approved, approval⟩)⟩
+
+-- Protocol safety is conditional on a well-formed starting checkpoint.
+def Safe (d : Durable) : Prop :=
+  (d.phase = .approved → approvalValid d) ∧
+  (d.phase = .scanning ∨ d.phase = .ready → d.approval = none)
+
+theorem safe_step {e a b} (safe : Safe a.disk) (h : Transition e a b) :
+    Safe b.disk := by
+  cases h with
+  | approve _ _ window begun inTime _ _ =>
+    exact ⟨fun _ => ⟨_, rfl, rfl, rfl, rfl, window, begun, inTime⟩, by simp [touch]⟩
+  | publishReady enabled _ =>
+    exact ⟨by simp [touch], fun _ => safe.2 (Or.inl enabled.2.1)⟩
+  | cancel => exact ⟨by simp [touch], by simp [touch]⟩
+  | complete => exact ⟨by simp [touch], by simp [touch]⟩
+  | _ => exact safe
+
+inductive Reach (e : Environment) (a : Runtime) : Runtime → Prop where
+  | refl : Reach e a a
+  | next {b c} : Reach e a b → Transition e b c → Reach e a c
+
+theorem crash_safe {e a b} (safe : Safe a.disk) (path : Reach e a b) :
+    Safe b.disk := by
+  induction path with
+  | refl => exact safe
+  | next _ h ih => exact safe_step ih h
+
+def LedgerSafe (d : Durable) : Prop :=
+  (∀ k ∈ d.intent, k ∈ d.scanned ∧ k.mtime < d.scope.cutoff) ∧
+  (∀ k ∈ d.settled, k ∈ d.scanned)
+
+theorem ledger_step {e a b} (safe : LedgerSafe a.disk)
+    (h : Transition e a b) : LedgerSafe b.disk := by
+  cases h <;> simp_all [LedgerSafe, touch, recovered, crash]
+
+theorem ledger_crash_safe {e a b} (safe : LedgerSafe a.disk) (path : Reach e a b) :
+    LedgerSafe b.disk := by
+  induction path with
+  | refl => exact safe
+  | next _ h ih => exact ledger_step ih h
+
+-- Only the unlink constructor can remove a physical generation. Replacement
+-- changes a generation, never removes one. Fresh equality at the destructive
+-- boundary protects replacements even after an intent/crash/recovery cycle.
+theorem removal_requires_approval {e a b n slot generation}
+    (h : Transition e a b)
+    (present : a.physical n slot = some generation)
+    (removed : b.physical n slot = none) :
+    a.disk.phase = .approved ∧ approvalValid a.disk ∧
+      ∃ k ∈ a.disk.intent, k.session = n ∧ k.slot = slot ∧
+        k.generation = generation ∧ k.mtime < a.disk.scope.cutoff := by
+  cases h with
+  | replace session changedSlot newGeneration =>
+    dsimp at removed
+    split at removed <;> simp_all
+  | unlink k enabled intent old same =>
+    dsimp at removed
+    split at removed
+    · rename_i eq
+      obtain ⟨rfl, rfl⟩ := eq
+      have gen : k.generation = generation :=
+        Option.some.inj (same.symm.trans present)
+      exact ⟨enabled.2.1, enabled.2.2, k, intent, rfl, rfl, gen, old⟩
+    · simp_all
+  | _ => simp_all [crash, recovered]
+
+theorem replay_cannot_inflate_accounting (d : Durable) (k : Key)
+    (settled : k ∈ d.settled) : (add k d.settled).length = d.settled.length := by
+  simp [add, settled]
+
+theorem inventory_monotone {e a b} (h : Transition e a b) :
+    (∀ n ∈ a.disk.names, n ∈ b.disk.names) ∧
+    (∀ k ∈ a.disk.scanned, k ∈ b.disk.scanned) ∧
+    (∀ k ∈ a.disk.settled, k ∈ b.disk.settled) := by
+  cases h <;> simp_all [touch, recovered, crash]
+
+-- Cancellation/complete/legacy/invalid never regain a worker or mutate disk.
+def closed (p : Phase) : Prop :=
+  p = .cancelled ∨ p = .completed ∨ p = .legacy ∨ p = .invalid
+
+theorem closed_disk_unchanged {e a b} (stop : closed a.disk.phase)
+    (h : Transition e a b) : b.disk = a.disk := by
+  rcases stop with stop | stop | stop | stop <;> cases h <;> try rfl
+  all_goals
+    simp_all [gate, recoverablePhase, scanOpen, applyOpen, working]
+
+-- RST-1: even a corrupt or blocked checkpoint cannot remove the ordinary
+-- readiness/foreground transitions. This does NOT measure contention/latency.
+theorem foreground_independent (e : Environment) (s : Runtime) :
+    Transition e s {s with httpReady := true} ∧
+    Transition e {s with httpReady := true}
+      {s with httpReady := true, foreground := s.foreground + 1} :=
+  ⟨.coreReady _, .foreground _ rfl⟩
+
+/- A completed finite enumeration suffices, irrespective of the order.
+This fold projects ONLY successful discovery commits in one allowed pass.
+The implementation still owes time to traverse the prefix, commit new names,
+reach EOF and commit endRoot; a finite directory need not fit a short lifetime.
+-/
+def inventoryPass : List Nat → List Nat → List Nat
+  | [], saved => saved
+  | n :: rest, saved => inventoryPass rest (add n saved)
+
+theorem pass_membership (order saved : List Nat) (n : Nat) :
+    n ∈ inventoryPass order saved ↔ n ∈ order ∨ n ∈ saved := by
+  induction order generalizing saved with
+  | nil => simp [inventoryPass]
+  | cons a rest ih =>
+    simp only [inventoryPass, ih, mem_add, List.mem_cons]
+    simp [or_assoc, or_left_comm]
+
+theorem complete_enumeration_discovers (e : Environment) (order saved : List Nat)
+    (covers : ∀ n ∈ e.root, n ∈ order) :
+    ∀ n ∈ e.root, n ∈ inventoryPass order saved :=
+  fun n hn => (pass_membership order saved n).mpr (Or.inl (covers n hn))
+
+-- Same remounted order [0,1], time for only its first entry per lifetime.
+-- Arbitrarily many restarts with durable deduplication still never discover 1.
+def prefixRuns : Nat → List Nat
+  | 0 => []
+  | n + 1 => inventoryPass ([0, 1].take 1) (prefixRuns n)
+
+theorem prefix_starvation (lifetimes : Nat) : 1 ∉ prefixRuns lifetimes := by
+  induction lifetimes with
+  | zero => simp [prefixRuns]
+  | succ n ih => simpa [prefixRuns, pass_membership] using ih
+
+theorem prefix_dedup_not_fair :
+    (∀ n, 1 ∉ prefixRuns n) ∧
+    (∀ n, 0 ∈ prefixRuns (n + 1)) := by
+  exact ⟨prefix_starvation, by intro n; simp [prefixRuns, pass_membership]⟩
+
+/- Fairness is a premise about the scheduler AND storage, not a consequence of
+one dedicated worker. Eventual discovery must include unseen names; processing
+fairness must include each finite unit within discovered sessions. The finite
+universe then admits a finite common horizon, even with crashes/replays.
+-/
+def Eventually (p : Nat → Prop) : Prop := ∃ t, p t
+
+theorem finite_horizon (xs : List α) (p : Nat → α → Prop)
+    (mono : ∀ i j, i ≤ j → ∀ x, p i x → p j x)
+    (fair : ∀ x ∈ xs, Eventually (fun t => p t x)) :
+    ∃ t, ∀ x ∈ xs, p t x := by
+  induction xs with
+  | nil => exact ⟨0, by simp⟩
+  | cons x xs ih =>
+    obtain ⟨a, ha⟩ := fair x (by simp)
+    obtain ⟨b, hb⟩ := ih (fun y hy => fair y (by simp [hy]))
+    exact ⟨max a b, by
+      intro y hy
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact mono a (max a b) (Nat.le_max_left _ _) y ha
+      · exact mono b (max a b) (Nat.le_max_right _ _) y (hb y hy)⟩
+
+-- Trace includes all transitions: reboots, blocked I/O, foreground demand,
+-- remount reordering, and only subsequently admitted maintenance commits.
+def Trace (e : Environment) (run : Nat → Runtime) : Prop :=
+  ∀ t, Transition e (run t) (run (t + 1))
+
+theorem trace_membership {e run} (h : Trace e run) (i j : Nat) (le : i ≤ j) :
+    (∀ n ∈ (run i).disk.names, n ∈ (run j).disk.names) ∧
+    (∀ k ∈ (run i).disk.scanned, k ∈ (run j).disk.scanned) ∧
+    (∀ k ∈ (run i).disk.settled, k ∈ (run j).disk.settled) := by
+  induction j with
+  | zero =>
+    have eq : i = 0 := by omega
+    subst i
+    exact ⟨fun _ hn => hn, fun _ hk => hk, fun _ hk => hk⟩
+  | succ j ih =>
+    by_cases eq : i = j + 1
+    · subst i
+      exact ⟨fun _ hn => hn, fun _ hk => hk, fun _ hk => hk⟩
+    · have prev := ih (by omega)
+      have step := inventory_monotone (h j)
+      exact ⟨fun n hn => step.1 n (prev.1 n hn),
+        fun k hk => step.2.1 k (prev.2.1 k hk),
+        fun k hk => step.2.2 k (prev.2.2 k hk)⟩
+
+theorem fair_progress (e : Environment) (run : Nat → Runtime) (trace : Trace e run)
+    (bound : ∀ k ∈ e.units, k.session ∈ e.root)
+    (discovery : ∀ n ∈ e.root, Eventually (fun t => n ∈ (run t).disk.names))
+    (processing : ∀ k ∈ e.units,
+      Eventually (fun t => k.session ∈ (run t).disk.names) →
+      Eventually (fun t => k ∈ (run t).disk.scanned)) :
+    ∃ horizon, (∀ n ∈ e.root, n ∈ (run horizon).disk.names) ∧
+      ∀ k ∈ e.units, k ∈ (run horizon).disk.scanned := by
+  obtain ⟨a, ha⟩ := finite_horizon e.root (fun t n => n ∈ (run t).disk.names)
+    (fun i j h n hn => (trace_membership trace i j h).1 n hn) discovery
+  obtain ⟨b, hb⟩ := finite_horizon e.units (fun t k => k ∈ (run t).disk.scanned)
+    (fun i j h k hk => (trace_membership trace i j h).2.1 k hk)
+    (fun k hk => processing k hk (discovery k.session (bound k hk)))
+  exact ⟨max a b,
+    fun n hn => (trace_membership trace a _ (Nat.le_max_left _ _)).1 n (ha n hn),
+    fun k hk => (trace_membership trace b _ (Nat.le_max_right _ _)).2.1 k (hb k hk)⟩
+
+-- Fairness alone has no deadline bound. Readiness additionally needs an
+-- end-of-enumeration commit and this horizon to fit the ORIGINAL deadline.
+theorem ready_with_productive_time (e : Environment) (s : Runtime)
+    (owned : working s) (scanning : s.disk.phase = .scanning)
+    (time : s.now < s.disk.scope.scanDeadline)
+    (eof : s.disk.rootComplete = true)
+    (names : ∀ n ∈ e.root, n ∈ s.disk.names)
+    (units : ∀ k ∈ e.units, k ∈ s.disk.scanned) :
+    Transition e s {s with disk := touch {s.disk with phase := .ready, readyAt := s.now, expires := s.now + 900} s.now} :=
+  .publishReady s ⟨owned, scanning, time⟩ ⟨eof, names, units⟩
+
+theorem fair_settlement (e : Environment) (run : Nat → Runtime) (trace : Trace e run)
+    (fair : ∀ k ∈ e.units, Eventually (fun t => k ∈ (run t).disk.settled)) :
+    ∃ horizon, allSettled e (run horizon) :=
+  finite_horizon e.units (fun t k => k ∈ (run t).disk.settled)
+    (fun i j h k hk => (trace_membership trace i j h).2.2 k hk) fair
+
+-- Rolling-anchor boundary examples (trusted UTC seconds); apply has no scan
+-- deadline or READY-expiry gate after durable approval, only recovery gates.
+example : eligible ⟨3, 0⟩ [3] (6 * 86400) ∧
+    eligible ⟨3, 6 * 86400⟩ [3] (12 * 86400) := by decide
+example : ¬ eligible ⟨3, 0⟩ [3] (12 * 86400) := by decide
+example : eligible ⟨3, 100⟩ [3] (100 + week) ∧
+    ¬ eligible ⟨3, 100⟩ [3] (101 + week) := by decide
+
+#print axioms crash_safe
+#print axioms approved_recovery_rolls_anchor
+#print axioms ledger_crash_safe
+#print axioms removal_requires_approval
+#print axioms replay_cannot_inflate_accounting
+#print axioms frozen_scope
+#print axioms closed_disk_unchanged
+#print axioms foreground_independent
+#print axioms complete_enumeration_discovers
+#print axioms prefix_dedup_not_fair
+#print axioms fair_progress
+#print axioms ready_with_productive_time
+#print axioms fair_settlement
+end Combined
 end RetentionResume

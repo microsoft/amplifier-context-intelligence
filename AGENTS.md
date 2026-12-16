@@ -268,17 +268,33 @@ lease crosses a scan yield, and recovery pages filter at most 512 PRIMARY KEY
 rows in memory, not SQL-filtered full scans. Resume only the unconfirmed preview,
 under its original scan deadline and ready expiry. Persist unconfirmed state in
 `current-preview.json`; keep `current-job.json` readable by the previous release.
-Do not reuse directory offsets after a remount or renew a deadline on restart.
+New previews use protocol 3 and the separate private `preview-inventory.sqlite3`
+(`preview_inventory.py`); it is not the expiry ledger or an apply manifest.
+Commit discovered names, counters, EOF and activity together; publish progress
+only after commit. Checkpoint EOF before reclaiming per-file rows in batches of
+at most 512; do not resume discovery until cleanup durably finishes the session.
+Completed sessions retain only their session marker. Discard directory offsets
+on **every** process replacement, including the same mount. Recovery revalidates
+supported formats, frozen scope,
+nonregressing counters and rolling 168-hour activity; only committed progress or
+successful recovery refreshes activity. Never renew the scan deadline or READY expiry.
+Keep protocol-2 previews on their existing path without opening the inventory.
+Bound inventory space separately from JSON checkpoints and preserve journal/JSON
+headroom; exhaustion fails maintenance, never drops deduplication state. Session
+compaction does not guarantee that one oversized unfinished session fits. Retry
+transient inventory units only after rollback, never an uncertain commit. Repeated
+prefix-only enumeration cannot guarantee progress: require discovery of unseen
+names and a committed EOF traversal before READY.
 Confirmation must durably supersede the preview before acknowledgement or
-deletion. Legacy confirmed jobs stay interrupted. The approved design for
-new jobs requires automatic continuation under [RET-2](CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs);
-the existing runtime does not implement it.
+deletion. All unfinished confirmed jobs still become interrupted on restart.
+The confirmed-deletion part of [RET-2](CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs)
+is model only; preview protocol 3 does not implement or authorize it.
 Public `completed` only after the final `_save` fully succeeds (stay
 `running`/`finalizing` until then); a post-replace
 directory fsync failure reports `failed` yet a reopen may still read the replaced
 terminal snapshot, an uncertain outcome that is not a durability guarantee. Shutdown
 must finish maintenance and drainers/real I/O before releasing external exclusion.
-Tests: `uv run pytest tests/test_online_retention.py tests/test_retention_client.py -q`.
+Tests: `uv run pytest tests/test_preview_inventory.py tests/test_online_retention.py tests/test_retention_client.py -q`.
 
 Nightly scheduling is an explicit online-only client opt-in:
 `blobs prune-scheduled --online --older-than 30d --server-url URL --admin-key-file PATH`.
@@ -302,7 +318,9 @@ Tests: `uv run pytest tests/test_retention_scheduler.py tests/test_retention_cli
 - Treat [RST-1](CONTRACTS.md#rst-1--optional-maintenance-does-not-gate-startup)
   as a release gate: keep retention checkpoint I/O and scanning off the HTTP
   startup path, fail closed on the prune API while it recovers, and do not
-  add a shutdown-only preview write. Retain the blocked-reader regression.
+  add a shutdown-only preview write. Retain blocked read/decode and alternating
+  no-recovery/active-recovery load comparisons in `tests/test_retention_foreground.py`;
+  health alone is insufficient. These local ASGI tests are not storage qualification.
 - Never publish an unchecked private expiry directory: ordinary blob writes
   consult it even if no preview UUID was saved. Leave existing state untouched;
   an untrustworthy expiry lookup is a retryable storage fault, not a field to
@@ -316,7 +334,8 @@ Tests: `uv run pytest tests/test_retention_scheduler.py tests/test_retention_cli
   a bounded number of attempts, rewriting the same atomic checkpoint; all other
   failures stay fail-closed and must not publish `ready` or start deletion.
 - In preview scans, retry transient root-entry `stat` before advancing the
-  directory cookie. Never replay a partial window or retry close or deletion.
+  directory cookie. Inventory-backed units may replay only after rollback of
+  names and accounting together; never retry close, an uncertain commit or deletion.
   Log the primary failure stage and errno even if the terminal checkpoint succeeds.
 - Parse blob URI paths as components without URL-decoding literal `%`, `?`, or `#`; retain structural, unsafe-component, metadata, and symlink guards.
 - A receipt `working_dir` scrub alone is not grounds for unsafe quarantine; refresh its digest and rebuild against the current DB. Legacy/v1 origin matching uses canonical source handle, ordinal, and line SHA without rewriting the old spool.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import errno
 import hashlib
 import json
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from context_intelligence_server import blob_retention as r
+from context_intelligence_server import preview_inventory as pi
 from context_intelligence_server.blob_coordination import (
     coordinator_for,
     wait_filesystem,
@@ -32,7 +34,9 @@ SNAPSHOT = "current-job.json"
 SNAPSHOT_LIMIT = 65_536
 PREVIEW_SNAPSHOT = "current-preview.json"
 PREVIEW_SNAPSHOT_LIMIT = 1_048_576
-PREVIEW_VERSION = 2
+PREVIEW_VERSION = 3
+LEGACY_PREVIEW_VERSION = 2
+PREVIEW_VERSIONS = (LEGACY_PREVIEW_VERSION, PREVIEW_VERSION)
 PREVIEW_MAX_NS = 96 * 60 * 60 * 10**9
 PREVIEW_CHECKPOINT_SECONDS = 30
 READY_NS = 15 * 60 * 10**9
@@ -108,6 +112,7 @@ class RetentionService:
         # Set by the single maintenance thread; sampled only after its load exits.
         self._load_phase = ("verify_root", r.LOCK)
         self._read_retryable = False
+        self._preview_protocol = PREVIEW_VERSION
 
     @classmethod
     async def open(
@@ -366,7 +371,7 @@ class RetentionService:
             confirmed, report, fingerprint = None, None, None
             if current is not None:
                 saved, foreign = self._decode_snapshot(current)
-                if saved.get("version") == PREVIEW_VERSION:
+                if saved.get("version") in PREVIEW_VERSIONS:
                     if preview is not None or "confirmed_base_sha256" in saved:
                         raise r.RetentionError("Conflicting retention checkpoints")
                     migrate, preview = True, current
@@ -380,7 +385,7 @@ class RetentionService:
                 # A migrated prerelease preview implicitly observed no v1 file.
                 base = saved.pop("confirmed_base_sha256", None)
                 if (
-                    saved.get("version") != PREVIEW_VERSION
+                    saved.get("version") not in PREVIEW_VERSIONS
                     or saved.get("confirmed") is not False
                     or not isinstance(saved.get("id"), str)
                     or (
@@ -524,6 +529,7 @@ class RetentionService:
         if foreign:
             return None
 
+        self._preview_protocol = saved["version"]
         saved["version"] = 1  # The public job schema is unchanged.
         self.job, self.report, self._cursor = saved, report, cursor
         self._progress = progress
@@ -536,13 +542,17 @@ class RetentionService:
             saved.update(state="interrupted", error="Clock moved backwards; preview was not resumed")
         elif state == "previewing" and now >= deadline:
             saved.update(state="failed", error="Preview scan deadline reached")
-        elif state == "ready" and now >= expires:
+        elif state == "ready" and expires is not None and now >= expires:
             saved.update(state="cancelled", error="Preview confirmation window expired")
         elif (
             same_mount and cursor.root_identity is not None
             and cursor.root_identity != r._identity(os.fstat(root.fd))
         ):
             saved.update(state="interrupted", error="Blob root changed since preview")
+        elif self._preview_protocol == PREVIEW_VERSION:
+            # Inventory transactions and recovery activity require EX ownership.
+            # Never reuse a cookie across *any* process replacement.
+            return self._recover_inventory
         elif not same_mount and state == "previewing" and windows:
             # Never trust an old cookie on a different mount. Rebuild the
             # estimate from completed sessions, not partial window counts.
@@ -553,6 +563,51 @@ class RetentionService:
         else:
             return None
         return self._checkpoint_preview
+
+    @pi.retry
+    def _recover_inventory(self) -> None:
+        job = self.job
+        assert job is not None and self.report is not None
+        # Called only by _load under the writer lease, outside HTTP startup.
+        with r.Root(self.path) as root, pi.Inventory.open(root) as inventory:
+            state = inventory.load(job)
+            now = time.time_ns()  # Gate at recovery commit, not initial read.
+            if (
+                state["windows"] < job["windows"]
+                or any(
+                    state["report"][key] < getattr(self.report, key)
+                    for key in r.PREVIEW_COUNTERS
+                )
+                or (
+                    type(state.get("last_started_at")) is int
+                    and state["last_started_at"] < job["preview_started_ns"]
+                )
+            ):
+                raise r.RetentionError("Preview inventory regressed behind its checkpoint")
+            if not pi.eligible(state.get("last_active_at"), state.get("last_started_at"), now):
+                raise r.RetentionError("Preview recovery activity is missing, future or older than 168h")
+            if now < self._last_wall:
+                raise r.RetentionError("Clock moved backwards during preview recovery")
+            if job["state"] == "previewing" and now >= job["preview_deadline_ns"]:
+                raise r.RetentionError("Preview scan deadline reached during recovery")
+            if job["state"] == "ready" and (
+                now >= job["expires_ns"] or not state["done"]
+                or state["report"] != asdict(self.report)
+            ):
+                raise r.RetentionError("Ready preview inventory does not match or has expired")
+            pending = inventory.pending()
+            identity = r._identity(os.fstat(root.fd))
+            state["last_started_at"] = state["last_active_at"] = now
+            inventory.save(state)
+        # Publish only after the durable recovery transaction has succeeded.
+        if job["state"] == "previewing":
+            self.report = r.Report(**state["report"])
+            job["windows"] = state["windows"]
+            self._cursor = r.ScanCursor(
+                root_identity=identity, session=pending, done=state["done"],
+            )
+            self._progress = r.PreviewProgress(r.Report(self.report.root, self.report.cutoff_ns))
+        self._last_wall = now
 
     @classmethod
     def _decode_progress(
@@ -601,8 +656,14 @@ class RetentionService:
         self, job: dict, report: r.Report, cursor: r.ScanCursor, progress: r.PreviewProgress
     ) -> None:
         assert job["confirmed"] is False
+        if self._preview_protocol == PREVIEW_VERSION:
+            # v3 persists logical progress only; even same-mount process
+            # replacements must enumerate anew. v2 remains byte-compatible.
+            cursor = copy.copy(cursor)
+            cursor.root_cookie = cursor.session_cookie = 0
+            cursor.blobs_identity = None
         self._persist({
-            **job, "version": PREVIEW_VERSION, "checkpoint_ns": self._last_wall,
+            **job, "version": self._preview_protocol, "checkpoint_ns": self._last_wall,
             "confirmed_base_sha256": self._confirmed_base,
             "mount": self._mount, "report": asdict(report), "cursor": asdict(cursor),
             "progress": {
@@ -619,7 +680,7 @@ class RetentionService:
 
     def _persist(self, saved: dict) -> None:
         body = json.dumps(saved, separators=(",", ":")).encode()
-        preview = saved["version"] == PREVIEW_VERSION
+        preview = saved["version"] in PREVIEW_VERSIONS
         limit = PREVIEW_SNAPSHOT_LIMIT if preview else SNAPSHOT_LIMIT
         if len(body) > limit:
             raise r.RetentionError("Retention job checkpoint exceeds size limit")
@@ -819,6 +880,10 @@ class RetentionService:
                     None if current is None else hashlib.sha256(current).hexdigest()
                 )
                 step = "write_initial_checkpoint"
+                self._preview_protocol = PREVIEW_VERSION
+                with r.Root(self.path) as root, pi.Inventory.open(root, create=True) as inventory:
+                    inventory.initialize(job, report)
+                step = "write_initial_checkpoint"
                 self._save_preview(job, report, cursor, progress)
             except (r.UnsafeMetadataDirectory, PermissionError) as exc:
                 logger.warning(
@@ -866,12 +931,14 @@ class RetentionService:
                     return None
                 if self._expired(self._scan_deadline, job["preview_deadline_ns"]):
                     raise r.RetentionError("Preview scan deadline reached")
+            if not applying and self._preview_protocol == PREVIEW_VERSION:
+                return self._inventory_window()
             return r.scan_window(
                 self.path,
                 cursor,
                 report,
                 job["preview_started_ns"],
-                **({} if applying else {"progress": self._progress}),
+                progress=None if applying else self._progress,
             )
 
         def checkpoint() -> None:
@@ -885,10 +952,12 @@ class RetentionService:
                     break
                 if self._expired(self._scan_deadline, job["preview_deadline_ns"]):
                     raise r.RetentionError("Preview scan deadline reached")
-            items = await self._work(scan_window)
+            durable = not applying and self._preview_protocol == PREVIEW_VERSION
+            items = await self._work(scan_window, exclusive=durable)
             if items is None:
                 break
-            job["windows"] += 1
+            if not durable:
+                job["windows"] += 1
             if not applying and self.accepting and time.monotonic() >= checkpoint_at:
                 self._preview_stage = "periodic_checkpoint"
                 await self._work(checkpoint, exclusive=True)
@@ -897,7 +966,54 @@ class RetentionService:
             if applying and items and not self.cancel_requested.is_set():
                 await self._batch(items)
             else:
-                await asyncio.sleep(0.001)
+                # Inventory commits take the writer lease too. Give foreground
+                # work the same inter-batch interval as confirmed EX batches.
+                await asyncio.sleep(0.05 if durable else 0.001)
+
+    @pi.retry
+    def _inventory_window(self) -> list[r.Candidate]:
+        job, report, progress = self.job, self.report, self._progress
+        assert job is not None and report is not None and progress is not None
+        cursor = copy.deepcopy(self._cursor)
+        report, progress = copy.deepcopy(report), copy.deepcopy(progress)
+        with r.Root(self.path) as root, pi.Inventory.open(root) as inventory:
+            state = inventory.load(job)
+            progress.inventory = inventory
+            try:
+                if inventory.cleaning is not None:
+                    # Do not discover another session until EOF cleanup has
+                    # reclaimed the previous one's keys. At most 512 rows per
+                    # lease; a crash cannot re-enter a partly reclaimed scan.
+                    inventory.cleanup()
+                    cursor.session = None
+                    cursor.session_cookie = 0
+                    cursor.blobs_identity = None
+                    items = []
+                else:
+                    items = r.scan_window(
+                        self.path, cursor, report, job["preview_started_ns"],
+                        progress=progress,
+                    )
+            finally:
+                progress.inventory = None
+            now = time.time_ns()
+            if now < state["last_active_at"]:
+                raise r.RetentionError("Clock moved backwards during preview")
+            if now >= job["preview_deadline_ns"]:
+                raise r.RetentionError("Preview scan deadline reached")
+            if inventory.changed or cursor.done != state["done"]:
+                state["last_active_at"] = now
+            state.update(
+                report=asdict(report), windows=job["windows"] + 1,
+                done=cursor.done, cleaning=inventory.cleaning,
+            )
+            inventory.save(state)
+        # Do not expose uncommitted counters/EOF to status, cancellation, or
+        # checkpoints. An uncertain commit fails maintenance, never replays it.
+        self.report, self._progress = report, progress
+        self._cursor.__dict__.update(cursor.__dict__)
+        job["windows"] = state["windows"]
+        return items
 
     async def _preview(self) -> None:
         job = self.job

@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Self
+from typing import TYPE_CHECKING, Self
 from zoneinfo import ZoneInfo
 
 from context_intelligence_server.blob_keys import (
@@ -34,6 +34,9 @@ from context_intelligence_server.blob_keys import (
     exact_address,
     parse_uri,  # noqa: F401  (re-exported for compatibility)
 )
+
+if TYPE_CHECKING:
+    from context_intelligence_server.preview_inventory import Inventory
 
 DATABASE = "expiry.sqlite3"
 BATCH_SIZE = 512
@@ -840,6 +843,8 @@ class PreviewProgress:
     report: Report
     completed: set[bytes] = field(default_factory=set)
     baseline: Report | None = None
+    # Protocol 3 attaches an inventory only for one admitted transaction.
+    inventory: Inventory | None = field(default=None, repr=False, compare=False)
 
     @staticmethod
     def key(name: str) -> bytes:
@@ -850,6 +855,8 @@ class PreviewProgress:
             self.baseline = replace(live, samples=list(live.samples))
 
     def finish(self, name: str, live: Report) -> None:
+        if self.inventory is not None:
+            self.inventory.finish(name)
         before = self.baseline
         if before is None:
             return
@@ -932,12 +939,14 @@ def scan_window(
 ) -> list[Candidate]:
     """Caller holds a process-local shared lease; all resources close on return."""
     items: list[Candidate] = []
+    inventory = progress.inventory if progress is not None else None
     inspected = 0
     started = time.monotonic_ns()
 
     def full() -> bool:
         return (
-            inspected >= max_entries
+            inventory is not None and inventory.cleaning is not None
+            or inspected >= max_entries
             or len(items) >= max_candidates
             or (inspected > 0 and time.monotonic_ns() - started >= budget_ns)
         )
@@ -959,7 +968,10 @@ def scan_window(
                     for name, cookie in entries:
                         inspected += 1
                         if name not in (".", "..", LOCK, METADATA) and (
-                            progress is None or progress.key(name) not in progress.completed
+                            progress is None or (
+                                not inventory.contains(name) if inventory is not None
+                                else progress.key(name) not in progress.completed
+                            )
                         ):
                             try:
                                 component(name)
@@ -973,10 +985,14 @@ def scan_window(
                                     cursor.blobs_identity = None
                                     if progress is not None:
                                         progress.begin(report)
+                                    if inventory is not None:
+                                        inventory.mark(name, done=False)
                                     break
                                 report.skipped += 1
                             except (ValueError, FileNotFoundError):
                                 report.skipped += 1
+                            if inventory is not None:
+                                inventory.mark(name)
                         cursor.root_cookie = cookie
                         if full():
                             return items
@@ -999,7 +1015,9 @@ def scan_window(
                         for name, cookie in entries:
                             inspected += 1
                             cursor.session_cookie = cookie
-                            if name not in (".", ".."):
+                            if name not in (".", "..") and (
+                                inventory is None or not inventory.contains(cursor.session, name)
+                            ):
                                 try:
                                     address = address_from_filename(
                                         cursor.session, name
@@ -1007,10 +1025,8 @@ def scan_window(
                                     if address is None:
                                         report.skipped += 1
                                     else:
-                                        st = os.stat(
-                                            address.filename,
-                                            dir_fd=fd,
-                                            follow_symlinks=False,
+                                        st = _root_entry_stat(
+                                            fd, address.filename, preview=inventory is not None,
                                         )
                                         if not _regular(st):
                                             report.skipped += 1
@@ -1034,7 +1050,11 @@ def scan_window(
                                 except (ValueError, FileNotFoundError):
                                     report.skipped += 1
                                 except OSError:
+                                    if inventory is not None:
+                                        raise
                                     report.errors += 1
+                                if inventory is not None:
+                                    inventory.mark(cursor.session, name)
                             if full():
                                 return items
                         finish_session()
@@ -1042,6 +1062,8 @@ def scan_window(
                 report.skipped += 1
                 finish_session()
             except OSError:
+                if inventory is not None:
+                    raise
                 # ELOOP and unsafe directories are skipped, never followed.
                 report.errors += 1
                 finish_session()
