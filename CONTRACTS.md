@@ -77,8 +77,10 @@ does not prove Python, filesystem behavior, or an end-to-end restart time.
 
 ## RET-2 — Proposed replacement for RET-1 restart policy (review only)
 
-RET-1 remains active. The review decision is whether to replace permanent
-interruption for **new-format** jobs with durable approval. Keep RET-1's
+**Design decision (2026-12-16):** The requester approved resuming explicitly
+confirmed **new-format** jobs after restart. This decision does not replace
+repository review or authorize a runtime change.
+RET-1 remains active pending adoption and the evidence below. Keep RET-1's
 preview isolation, deadlines, compatibility and checkpoint size limits.
 Restart is not cancellation. Requiring a whole scan or apply within one
 replica lifetime can prevent reclamation indefinitely.
