@@ -203,6 +203,36 @@ preview isolation, deadlines, compatibility and separate checkpoint/inventory li
 Restart is not cancellation. Requiring a whole scan or apply within one
 replica lifetime can prevent reclamation indefinitely.
 
+### Decision requested from maintainers
+
+A replica stops after accepting a start but before the client receives its
+response. Today a confirmed job stays interrupted; starting over requires a
+new preview and confirmation. Repeating this cycle can prevent completion.
+For new-format jobs only, should a replacement finish the same authorized
+work without another start? Record the decision, scope and reviewed revision
+in the PR. The tradeoff is that deletion can continue after the operator
+disconnects, and the service must retain candidate evidence until settlement.
+
+Under the proposal, API and CLI callers inspect the original job ID after a
+lost response. Repeating a start cannot grant a second approval, extend the
+window or create another worker. Operators use acknowledged cancellation,
+not a restart, to stop further admissions. Storage writers and maintenance
+must coordinate so a replacement cannot be removed between validation and
+unlink. A single configured replica is not proof of exclusive ownership.
+
+### Proposed obligations
+
+- Seal eligible candidates before READY, separately from temporary discovery
+  names. Bind each to its physical generation and logical size. Never rebuild
+  approved membership by scanning the live tree. Reject incomplete seals and
+  unqualified storage. Confirming commits approval and started state together.
+- Persist intent before unlink. Settle each candidate and its accounting once.
+  Distinguish proven deletion, changed or skipped, and unresolved outcomes.
+  Absence alone after a crash does not establish who deleted a file. Never
+  credit uncertain bytes, claim successful completion with unresolved work,
+  or equate logical bytes deleted with physical space reclaimed.
+- Commit cancellation before acknowledging it. Reconcile in-flight outcomes
+  without admitting any further deletion; keep the partial report terminal.
 - Commit progress and accounting together for bounded logical units, including
   inventory construction and large single sessions. Never trust directory
   offsets after remount. Retry transient faults without counting partial work

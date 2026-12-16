@@ -12,6 +12,9 @@ Unlink requires a fresh identity check under exclusion. No recreation of that
 generation, no external writers. Actual enumeration may replay from the start.
 The inner progress argument separately abstracts a finite stable pass, not a promise
 of termination under churn, hung storage, starvation or perpetual crashes.
+The earlier models deliberately idealize attribution of absence. For the RET-2
+destructive-path obligations use Sealed below: it permits external removal,
+requires positive deletion evidence, and does not promise to settle uncertainty.
 -/
 import Lean
 namespace RetentionResume
@@ -748,4 +751,557 @@ example : eligible ⟨3, 100⟩ [3] (100 + week) ∧
 #print axioms ready_with_productive_time
 #print axioms fair_settlement
 end Combined
+
+/- Sealed RET-2 destructive-path DESIGN model (no runtime authorization).
+
+This strengthens, rather than silently reuses, Combined's coarse settlement.
+Combined.Transition.settle records disposition, not proof that this job deleted bytes.
+Earlier `can_finish`/fair-settlement assumptions must NOT be applied
+to an ambiguous post-intent absence. Here unresolved work blocks completion.
+
+Connection: SealSource consumes Combined's completed discovery and exact eligible
+key universe; Scope, Key, add, the rolling eligibility predicate and week are
+reused. The approval projection below proves the previous approval predicate,
+NOT a full simulation of either Python or the earlier destructive transitions.
+
+Assumptions still owed by implementation/storage:
+* The seal is an atomic durable publication of a complete, uniquely keyed
+  inventory. Building it may take bounded transactions; no seal is usable until
+  complete. Its membership, sizes, cutoff and generation never change afterward.
+* Every transition is serialized by one background worker. `unlink` tests the
+  physical generation AND removes it under the SAME exclusion, with no TOCTOU
+  gap. Generations cannot be reused; an inode/stat tuple is not assumed adequate.
+* Durable transactions survive replacement without rollback. Failed/staged/
+  ENOSPC units are `wait`; uncertain commits require revalidation, not replay.
+* `observed` is volatile evidence of our successful generation-guarded unlink.
+  `receipts` is durable positive evidence committed from that observation.
+  Neither an intent nor a missing file produces a receipt. A crash in the gap
+  loses observation and leaves unresolved work. A provider-specific recovery
+  proof could extend this model, but is not assumed or manufactured here.
+* `effects` is ghost history for proofs, NOT recoverable state or a source of
+  evidence. External deletion and replacement can occur between transitions.
+* Cancellation commits a fence before acknowledgment. Already performed effects
+  may be reconciled afterward; no new intent/unlink is admitted. Cancellation
+  remains terminal even while its partial report is refined.
+
+Logical credited bytes are derived from unique sealed rows, not disk free space.
+This model proves safety, not guaranteed completion when evidence is lost.
+Combined's conditional discovery/fairness and RST-1 latency obligations remain.
+-/
+namespace Sealed
+open Combined (Scope Key add)
+
+structure Candidate where
+  key : Key
+  logicalBytes : Nat
+  deriving DecidableEq
+
+structure Manifest where
+  scope : Scope
+  members : List Candidate
+  deriving DecidableEq
+
+def wellFormed (m : Manifest) : Prop :=
+  (m.members.map Candidate.key).Nodup ∧
+    ∀ c ∈ m.members, c.key.mtime < m.scope.cutoff
+
+theorem sealed_rows_unique {m : Manifest} (valid : wellFormed m) : m.members.Nodup := by
+  have strip : ∀ xs : List Candidate, (xs.map Candidate.key).Nodup → xs.Nodup := by
+    intro xs
+    induction xs with
+    | nil => simp
+    | cons x xs ih =>
+      intro unique
+      simp only [List.map_cons, List.nodup_cons] at unique ⊢
+      exact ⟨fun member => unique.1 (List.mem_map_of_mem member), ih unique.2⟩
+  exact strip m.members valid.1
+
+-- Exact membership, not just a subset of a live rescan, is the seal boundary.
+def SealSource (e : Combined.Environment) (preview : Combined.Runtime)
+    (m : Manifest) : Prop :=
+  Combined.allScanned e preview ∧ preview.disk.scope = m.scope ∧
+    ∀ k, k ∈ m.members.map Candidate.key ↔
+      k ∈ e.units ∧ k.mtime < m.scope.cutoff
+
+structure Authorization where
+  manifest : Manifest
+  approvedAt : Nat
+  startedAt : Nat
+  deriving DecidableEq
+
+inductive Phase where
+  | building | ready | running | cancelled | completed | legacy | invalid
+  deriving DecidableEq
+
+inductive Row where
+  | pending | intent | unresolved | deleted | changed | skipped
+  deriving DecidableEq
+
+structure Durable where
+  scope : Scope
+  protocol : Nat
+  phase : Phase
+  manifest : Option Manifest
+  approval : Option Authorization
+  readyAt : Nat
+  expires : Nat
+  lastActive : Nat
+  lastStarted : Nat
+  rows : Candidate → Row
+  receipts : List Candidate
+
+structure State where
+  disk : Durable
+  now : Nat
+  owner : Bool
+  physical : Nat → Nat → Option Nat
+  observed : List Candidate
+  effects : List Candidate
+
+def member (d : Durable) (c : Candidate) : Prop :=
+  ∃ m, d.manifest = some m ∧ c ∈ m.members
+
+def approved (d : Durable) : Prop :=
+  ∃ m a, d.manifest = some m ∧ d.approval = some a ∧
+    a.manifest = m ∧ m.scope = d.scope ∧ wellFormed m ∧
+    a.startedAt = a.approvedAt ∧ d.expires = d.readyAt + 900 ∧
+    d.readyAt ≤ a.approvedAt ∧ a.approvedAt < d.expires
+
+def active (s : State) : Prop :=
+  s.owner = true ∧ s.disk.phase = .running ∧ approved s.disk
+
+-- No worker may unlink after the cancellation fence, but reconciliation may
+-- still record evidence of effects which actually preceded that fence.
+def reconciling (s : State) : Prop :=
+  (s.disk.phase = .running ∨ s.disk.phase = .cancelled) ∧ approved s.disk
+
+def terminal (r : Row) : Prop := r = .deleted ∨ r = .changed ∨ r = .skipped
+
+def update (rows : Candidate → Row) (c : Candidate) (r : Row) : Candidate → Row :=
+  fun k => if k = c then r else rows k
+
+def record (s : State) (c : Candidate) (r : Row) : State :=
+  {s with disk := {s.disk with rows := update s.disk.rows c r, lastActive := s.now}}
+
+def crash (s : State) : State := {s with owner := false, observed := []}
+
+def removePhysical (s : State) (c : Candidate) : Nat → Nat → Option Nat :=
+  fun n f => if n = c.key.session ∧ f = c.key.slot then none else s.physical n f
+
+def unlinked (s : State) (c : Candidate) : State :=
+  {s with
+    physical := removePhysical s c,
+    observed := add c s.observed, effects := add c s.effects}
+
+def recovered (s : State) : State :=
+  {s with
+    owner := true, observed := [],
+    disk := {s.disk with lastActive := s.now, lastStarted := s.now}}
+
+-- A start is committed once. Replaying its lost response observes this exact
+-- operation, even past READY expiry, and cannot change state or create a worker.
+def replayStart (s : State) (scope : Scope) (m : Manifest) : State × Bool :=
+  (s, match s.disk.approval with
+    | none => false
+    | some a => decide (s.disk.phase = .running ∧ s.disk.scope = scope ∧
+        s.disk.manifest = some m ∧ a.manifest = m))
+
+def recoveryGate (e : Combined.Environment) (s : State) : Prop :=
+  s.owner = false ∧ e.exclusive = true ∧ e.trustedClock = true ∧
+    s.disk.phase = .running ∧ approved s.disk ∧
+    eligible ⟨s.disk.protocol, s.disk.lastActive⟩ e.supported s.now
+
+inductive Step (e : Combined.Environment) : State → State → Prop where
+  | wait (s) : Step e s s
+  | crash (s) : Step e s (crash s)
+  | tick (s) (t) (ordered : s.now ≤ t) : Step e s {s with now := t}
+  | externalRemove (s c) : Step e s {s with physical := removePhysical s c}
+  | replace (s) (session slot generation) :
+      Step e s {s with physical := fun n f =>
+        if n = session ∧ f = slot then some generation else s.physical n f}
+  | publishSeal (s) (m) (preview) (building : s.disk.phase = .building)
+      (empty : s.disk.manifest = none) (noApproval : s.disk.approval = none)
+      (identity : m.scope = s.disk.scope) (valid : wellFormed m)
+      (source : SealSource e preview m) (inTime : s.now < m.scope.scanDeadline) :
+      Step e s {s with disk := {s.disk with
+        phase := .ready, manifest := some m, readyAt := s.now, expires := s.now + 900}}
+  | start (s m) (ready : s.disk.phase = .ready)
+      (sealed : s.disk.manifest = some m) (valid : wellFormed m)
+      (identity : m.scope = s.disk.scope) (noApproval : s.disk.approval = none)
+      (window : s.disk.expires = s.disk.readyAt + 900)
+      (begun : s.disk.readyAt ≤ s.now) (inTime : s.now < s.disk.expires)
+      (authorized : Bool) (explicitAdmin : authorized = true)
+      (qualified : e.exclusive = true) :
+      Step e s {s with
+        owner := true, disk := {s.disk with
+        phase := .running, approval := some ⟨m, s.now, s.now⟩,
+        lastActive := s.now, lastStarted := s.now}}
+  | replay (s scope m) : Step e s (replayStart s scope m).1
+  | recover (s) (allowed : recoveryGate e s) : Step e s (recovered s)
+  | mark (s c) (enabled : active s) (sealed : member s.disk c)
+      (pending : s.disk.rows c = .pending) :
+      Step e s (record s c .intent)
+  | unlink (s c) (enabled : active s) (sealed : member s.disk c)
+      (intent : s.disk.rows c = .intent)
+      (same : s.physical c.key.session c.key.slot = some c.key.generation) :
+      Step e s (unlinked s c)
+  | receipt (s c) (enabled : reconciling s) (observed : c ∈ s.observed) :
+      Step e s {s with disk := {s.disk with
+        receipts := add c s.disk.receipts, lastActive := s.now}}
+  | settleDeleted (s c) (enabled : reconciling s) (sealed : member s.disk c)
+      (inFlight : s.disk.rows c = .intent ∨ s.disk.rows c = .unresolved)
+      (proof : c ∈ s.disk.receipts) :
+      Step e s (record s c .deleted)
+  | unknownAbsence (s c) (enabled : reconciling s) (sealed : member s.disk c)
+      (intent : s.disk.rows c = .intent)
+      (absent : s.physical c.key.session c.key.slot = none)
+      (noObservation : c ∉ s.observed) (noProof : c ∉ s.disk.receipts) :
+      Step e s (record s c .unresolved)
+  | settleChanged (s c generation) (enabled : reconciling s)
+      (sealed : member s.disk c) (unsettled : ¬ terminal (s.disk.rows c))
+      (present : s.physical c.key.session c.key.slot = some generation)
+      (changed : generation ≠ c.key.generation) :
+      Step e s (record s c .changed)
+  | skipAbsent (s c) (enabled : reconciling s) (sealed : member s.disk c)
+      (beforeIntent : s.disk.rows c = .pending)
+      (absent : s.physical c.key.session c.key.slot = none) :
+      Step e s (record s c .skipped)
+  | cancel (s) (unfinished : s.disk.phase = .building ∨ s.disk.phase = .ready ∨
+      s.disk.phase = .running) :
+      Step e s {s with
+        owner := false,
+        disk := {s.disk with phase := .cancelled, lastActive := s.now}}
+  | complete (s) (enabled : active s)
+      (done : ∀ c, member s.disk c → terminal (s.disk.rows c)) :
+      Step e s {s with
+        owner := false,
+        disk := {s.disk with phase := .completed, lastActive := s.now}}
+
+inductive Reach (e : Combined.Environment) (a : State) : State → Prop where
+  | refl : Reach e a a
+  | next {b c} : Reach e a b → Step e b c → Reach e a c
+
+theorem crash_cuts {e a b} (_h : Step e a b) :
+    Step e a (crash a) ∧ Step e b (crash b) := ⟨.crash _, .crash _⟩
+
+theorem scope_fixed {e a b} (h : Step e a b) : b.disk.scope = a.disk.scope := by
+  cases h <;> rfl
+
+theorem seal_fixed_step {e a b m} (sealed : a.disk.manifest = some m)
+    (h : Step e a b) : b.disk.manifest = some m := by
+  cases h <;> simp_all [record, recovered, crash, unlinked, replayStart]
+
+theorem sealed_membership_never_expands {e a b m} (sealed : a.disk.manifest = some m)
+    (path : Reach e a b) : b.disk.manifest = some m := by
+  induction path with
+  | refl => exact sealed
+  | next _ h ih => exact seal_fixed_step ih h
+
+theorem approval_fixed_step {e a b auth} (approved : a.disk.approval = some auth)
+    (h : Step e a b) : b.disk.approval = some auth := by
+  cases h <;> simp_all [record, recovered, crash, unlinked, replayStart]
+
+-- No phase/owner/row/receipt/activity changes when answering a replay.
+theorem replay_is_observation (s : State) (scope : Scope) (m : Manifest) :
+    (replayStart s scope m).1 = s := rfl
+
+theorem lost_start_reply {s m auth} (running : s.disk.phase = .running)
+    (sealed : s.disk.manifest = some m) (approval : s.disk.approval = some auth)
+    (bound : auth.manifest = m) :
+    replayStart s s.disk.scope m = (s, true) := by
+  simp [replayStart, running, sealed, approval, bound]
+
+theorem missing_approval_cannot_replay {s scope m} (missing : s.disk.approval = none) :
+    (replayStart s scope m).2 = false := by simp [replayStart, missing]
+
+def AuthorizationSafe (d : Durable) : Prop :=
+  (d.phase = .running → approved d) ∧
+    (d.phase = .building ∨ d.phase = .ready → d.approval = none)
+
+theorem authorization_step {e a b} (safe : AuthorizationSafe a.disk)
+    (h : Step e a b) : AuthorizationSafe b.disk := by
+  cases h with
+  | start m _ sealed valid identity _ window begun inTime _ _ _ =>
+    exact ⟨fun _ => ⟨m, ⟨m, a.now, a.now⟩, sealed, rfl, rfl,
+      identity, valid, rfl, window, begun, inTime⟩, by simp⟩
+  | publishSeal => exact ⟨by simp, by simp_all⟩
+  | cancel => exact ⟨by simp, by simp⟩
+  | complete => exact ⟨by simp, by simp⟩
+  | _ => exact safe
+
+theorem approval_survives_arbitrary_crashes {e a b} (safe : AuthorizationSafe a.disk)
+    (path : Reach e a b) : AuthorizationSafe b.disk := by
+  induction path with
+  | refl => exact safe
+  | next _ h ih => exact authorization_step ih h
+
+-- Nonpending rows cannot be synthesized outside the sealed membership.
+def MembershipSafe (d : Durable) : Prop :=
+  ∀ c, d.rows c ≠ .pending → member d c
+
+theorem membership_step {e a b} (safe : MembershipSafe a.disk)
+    (h : Step e a b) : MembershipSafe b.disk := by
+  cases h <;> simp_all [MembershipSafe, member, record, update, recovered,
+    crash, unlinked, replayStart]
+  all_goals
+    intro c hc
+    split at hc <;> simp_all
+
+theorem membership_survives_replacements {e a b} (safe : MembershipSafe a.disk)
+    (path : Reach e a b) : MembershipSafe b.disk := by
+  induction path with
+  | refl => exact safe
+  | next _ h ih => exact membership_step ih h
+
+-- Ghost history establishes attribution; it is never consulted by a transition.
+def EvidenceSafe (s : State) : Prop :=
+  (∀ c ∈ s.observed, c ∈ s.effects) ∧
+    (∀ c ∈ s.disk.receipts, c ∈ s.effects) ∧
+    (∀ c, s.disk.rows c = .deleted → c ∈ s.disk.receipts)
+
+theorem evidence_record {s c r} (safe : EvidenceSafe s)
+    (proof : r = .deleted → c ∈ s.disk.receipts) : EvidenceSafe (record s c r) := by
+  refine ⟨safe.1, safe.2.1, ?_⟩
+  intro k deleted
+  by_cases same : k = c
+  · subst k
+    exact proof (by simpa [record, update] using deleted)
+  · exact safe.2.2 k (by simpa [record, update, same] using deleted)
+
+theorem evidence_step {e a b} (safe : EvidenceSafe a) (h : Step e a b) :
+    EvidenceSafe b := by
+  cases h
+  all_goals first
+    | apply evidence_record safe
+      intro deleted
+      simp_all
+    | simp_all [EvidenceSafe, recovered, crash, unlinked, replayStart]
+
+theorem evidence_survives_arbitrary_crashes {e a b} (safe : EvidenceSafe a)
+    (path : Reach e a b) : EvidenceSafe b := by
+  induction path with
+  | refl => exact safe
+  | next _ h ih => exact evidence_step ih h
+
+theorem deletion_credit_requires_positive_evidence {s c} (safe : EvidenceSafe s)
+    (credited : s.disk.rows c = .deleted) :
+    c ∈ s.disk.receipts ∧ c ∈ s.effects :=
+  ⟨safe.2.2 c credited, safe.2.1 c (safe.2.2 c credited)⟩
+
+-- Exactly one logical contribution per sealed candidate. Sizes remain part of
+-- the immutable approval; no claim is made about physical bytes reclaimed.
+def credit (d : Durable) (c : Candidate) : Nat :=
+  if d.rows c = .deleted then c.logicalBytes else 0
+
+def logicalBytes (d : Durable) : Nat :=
+  match d.manifest with
+  | none => 0
+  | some m => (m.members.map (credit d)).foldr (· + ·) 0
+
+theorem unresolved_not_credited {d c} (h : d.rows c = .unresolved) :
+    credit d c = 0 ∧ ¬ terminal (d.rows c) := by simp [credit, terminal, h]
+
+theorem receipt_replay_idempotent (s : State) (c : Candidate)
+    (saved : c ∈ s.disk.receipts) :
+    add c s.disk.receipts = s.disk.receipts := by simp [add, saved]
+
+theorem settlement_idempotent (s : State) (c : Candidate) :
+    record (record s c .deleted) c .deleted = record s c .deleted := by
+  simp only [record]
+  congr 2
+  funext k
+  by_cases same : k = c <;> simp [update, same]
+
+theorem settled_row_fixed {e a b c} (settled : terminal (a.disk.rows c))
+    (h : Step e a b) : b.disk.rows c = a.disk.rows c := by
+  cases h <;> simp_all [record, update, terminal, recovered, crash, unlinked, replayStart]
+  all_goals
+    intro same
+    subst c
+    rcases settled with h | h | h <;> simp_all
+
+theorem settlement_not_recounted {e a b c} (settled : terminal (a.disk.rows c))
+    (path : Reach e a b) : b.disk.rows c = a.disk.rows c := by
+  induction path with
+  | refl => rfl
+  | next _ h ih =>
+    rw [settled_row_fixed (by simpa [ih] using settled) h, ih]
+
+theorem settled_credit_fixed {e a b c} (settled : terminal (a.disk.rows c))
+    (path : Reach e a b) : credit b.disk c = credit a.disk c := by
+  simp only [credit, settlement_not_recounted settled path]
+
+-- Cancellation is a terminal admission decision, not a frozen partial report.
+theorem cancellation_fence_step {e a b} (cancelled : a.disk.phase = .cancelled)
+    (h : Step e a b) : b.disk.phase = .cancelled := by
+  cases h <;> simp_all [active, recoveryGate, record, crash, replayStart]
+
+theorem cancelled_never_revives {e a b} (cancelled : a.disk.phase = .cancelled)
+    (path : Reach e a b) : b.disk.phase = .cancelled := by
+  induction path with
+  | refl => exact cancelled
+  | next _ h ih => exact cancellation_fence_step ih h
+
+theorem no_unlink_after_cancellation {s : State} (cancelled : s.disk.phase = .cancelled) :
+    ¬ active s := by simp [active, cancelled]
+
+-- Other terminal states are equally final; cancellation alone permits later
+-- settlement of a pre-fence effect, without changing that terminal phase.
+def closed (p : Phase) : Prop :=
+  p = .cancelled ∨ p = .completed ∨ p = .legacy ∨ p = .invalid
+
+theorem closed_phase_fixed_step {e a b} (stopped : closed a.disk.phase)
+    (h : Step e a b) : b.disk.phase = a.disk.phase := by
+  rcases stopped with stopped | stopped | stopped | stopped <;>
+    cases h <;> simp_all [active, recoveryGate, record, crash, replayStart]
+
+theorem closed_never_revives {e a b} (stopped : closed a.disk.phase)
+    (path : Reach e a b) : b.disk.phase = a.disk.phase := by
+  induction path with
+  | refl => rfl
+  | next _ h ih =>
+    rw [closed_phase_fixed_step (by simpa [ih] using stopped) h, ih]
+
+theorem unresolved_blocks_completion {s : State} {c} (sealed : member s.disk c)
+    (unknown : s.disk.rows c = .unresolved) :
+    ¬ (∀ k, member s.disk k → terminal (s.disk.rows k)) := by
+  intro done
+  have := done c sealed
+  simp_all [terminal]
+
+-- A replacement is tested at unlink itself, not merely when intent was saved.
+theorem replacement_cannot_use_old_intent {s : State} {c : Candidate} {generation}
+    (present : s.physical c.key.session c.key.slot = some generation)
+    (different : generation ≠ c.key.generation) :
+    ¬ s.physical c.key.session c.key.slot = some c.key.generation := by
+  simp_all
+
+-- Distinguished from externalRemove: only this maintenance transition creates
+-- evidence, and its guard binds the approved manifest, intent and generation.
+theorem unlink_boundary {s c} (enabled : active s) (sealed : member s.disk c)
+    (intent : s.disk.rows c = .intent)
+    (same : s.physical c.key.session c.key.slot = some c.key.generation) :
+    approved s.disk ∧ member s.disk c ∧ s.disk.rows c = .intent ∧
+      s.physical c.key.session c.key.slot = some c.key.generation ∧
+      (unlinked s c).disk = s.disk :=
+  ⟨enabled.2.2, sealed, intent, same, rfl⟩
+
+theorem removed_location {s c session slot generation}
+    (present : s.physical session slot = some generation)
+    (absent : removePhysical s c session slot = none) :
+    session = c.key.session ∧ slot = c.key.slot := by
+  by_cases hit : session = c.key.session ∧ slot = c.key.slot
+  · exact hit
+  · simp [removePhysical, hit, present] at absent
+
+-- A statement about ALL transitions, not merely the inputs of `unlink`.
+-- External actors can remove files without this job's approval, but every
+-- maintenance-caused disappearance binds membership, intent and generation.
+theorem disappearance_boundary {e a b session slot generation}
+    (present : a.physical session slot = some generation)
+    (absent : b.physical session slot = none) (h : Step e a b) :
+    (∃ c, b = {a with physical := removePhysical a c}) ∨
+      (active a ∧ ∃ c, member a.disk c ∧ a.disk.rows c = .intent ∧
+        c.key.session = session ∧ c.key.slot = slot ∧
+        c.key.generation = generation ∧ b = unlinked a c) := by
+  cases h with
+  | externalRemove c => exact Or.inl ⟨c, rfl⟩
+  | unlink c enabled sealed intent same =>
+    have hit := removed_location present absent
+    have identity : c.key.generation = generation := by
+      rw [hit.1, hit.2] at present
+      exact (Option.some.inj (same.symm.trans present))
+    exact Or.inr ⟨enabled, c, sealed, intent, hit.1.symm, hit.2.symm, identity, rfl⟩
+  | replace n f gen =>
+    simp only at absent
+    split at absent <;> simp_all
+  | _ => simp_all [record, crash, recovered, replayStart]
+
+-- These two post-crash observations are indistinguishable to recovery.
+-- Knowing an intent and absence cannot identify which actor removed the file.
+def eraseGhost (s : State) : State := {s with effects := []}
+
+theorem absence_cannot_identify_deleter (s : State) (c : Candidate) :
+    eraseGhost (crash (unlinked s c)) =
+      eraseGhost (crash {s with physical := removePhysical s c}) := rfl
+
+theorem absent_without_receipt_stays_uncredited {e a b c}
+    (safe : EvidenceSafe a) (noProof : c ∉ b.disk.receipts)
+    (path : Reach e a b) : credit b.disk c = 0 := by
+  have hb := evidence_survives_arbitrary_crashes safe path
+  have notDeleted : b.disk.rows c ≠ .deleted := fun h => noProof (hb.2.2 c h)
+  simp [credit, notDeleted]
+
+-- Concrete crash boundary: unlink succeeded, but its observation was lost before
+-- a receipt commit. Even a successful new owner cannot invent deletion credit.
+theorem crash_gap_is_unresolved {e s c} (enabled : active s)
+    (sealed : member s.disk c) (intent : s.disk.rows c = .intent)
+    (noProof : c ∉ s.disk.receipts) :
+    let next := recovered (crash (unlinked s c))
+    Step e next (record next c .unresolved) ∧
+      credit (record next c .unresolved).disk c = 0 := by
+  dsimp only
+  constructor
+  · apply Step.unknownAbsence
+    · exact ⟨Or.inl enabled.2.1, enabled.2.2⟩
+    · exact sealed
+    · exact intent
+    · simp [recovered, crash, unlinked, removePhysical]
+    · simp [recovered, crash]
+    · exact noProof
+  · simp [credit, record, update]
+
+-- Reuse the previous rolling gate without adding READY expiry after approval.
+theorem recovery_preserves_approval_and_seal (s : State) :
+    (recovered s).disk.approval = s.disk.approval ∧
+    (recovered s).disk.manifest = s.disk.manifest ∧
+    (recovered s).disk.scope = s.disk.scope ∧
+    (recovered s).disk.expires = s.disk.expires := ⟨rfl, rfl, rfl, rfl⟩
+
+theorem successful_recovery_rolls_anchor {e s later} (allowed : recoveryGate e s)
+    (ordered : s.now ≤ later) (recent : later ≤ s.now + week) :
+    recoveryGate e {crash (recovered s) with now := later} := by
+  obtain ⟨_, exclusive, trusted, running, approval, supported, _, _⟩ := allowed
+  exact ⟨rfl, exclusive, trusted, running, approval, supported, ordered, recent⟩
+
+-- A control-only projection connects stronger sealed approval to Combined.
+def priorControl (d : Durable) : Combined.Durable :=
+  {scope := d.scope, protocol := d.protocol, valid := true,
+    phase := .approved, lastActive := some d.lastActive, lastStarted := some d.lastStarted,
+    readyAt := d.readyAt, expires := d.expires,
+    approval := d.approval.map (fun a =>
+      ⟨a.manifest.scope, d.readyAt, d.expires, a.approvedAt⟩),
+    names := [], rootComplete := true, scanned := [], intent := [], settled := []}
+
+theorem sealed_approval_implies_prior_control {d} (valid : approved d) :
+    Combined.approvalValid (priorControl d) := by
+  obtain ⟨m, a, _, ha, hm, scope, _, _, window, begun, inTime⟩ := valid
+  exact ⟨⟨a.manifest.scope, d.readyAt, d.expires, a.approvedAt⟩,
+    by simp [priorControl, ha], by simpa [hm] using scope,
+    rfl, rfl, window, begun, inTime⟩
+
+#print axioms sealed_membership_never_expands
+#print axioms sealed_rows_unique
+#print axioms approval_survives_arbitrary_crashes
+#print axioms lost_start_reply
+#print axioms missing_approval_cannot_replay
+#print axioms membership_step
+#print axioms membership_survives_replacements
+#print axioms evidence_survives_arbitrary_crashes
+#print axioms deletion_credit_requires_positive_evidence
+#print axioms unresolved_not_credited
+#print axioms settlement_idempotent
+#print axioms settlement_not_recounted
+#print axioms settled_credit_fixed
+#print axioms cancelled_never_revives
+#print axioms closed_never_revives
+#print axioms unresolved_blocks_completion
+#print axioms replacement_cannot_use_old_intent
+#print axioms disappearance_boundary
+#print axioms absence_cannot_identify_deleter
+#print axioms absent_without_receipt_stays_uncredited
+#print axioms crash_gap_is_unresolved
+#print axioms successful_recovery_rolls_anchor
+#print axioms sealed_approval_implies_prior_control
+end Sealed
 end RetentionResume

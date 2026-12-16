@@ -289,6 +289,10 @@ Confirmation must durably supersede the preview before acknowledgement or
 deletion. All unfinished confirmed jobs still become interrupted on restart.
 The confirmed-deletion part of [RET-2](CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs)
 is model only; preview protocol 3 does not implement or authorize it.
+For RET-2 review, distinguish a committed start with a lost reply from a
+missing approval. Exercise both sides of each intent, unlink, settlement and
+cancellation boundary. Require evidence of generation protection through
+unlink, not just a prior fingerprint check. Absence is not a deletion receipt.
 Public `completed` only after the final `_save` fully succeeds (stay
 `running`/`finalizing` until then); a post-replace
 directory fsync failure reports `failed` yet a reopen may still read the replaced

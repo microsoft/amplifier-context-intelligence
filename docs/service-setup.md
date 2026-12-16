@@ -155,6 +155,9 @@ Journal-before-unlink and pinned-directory fsync-before-completion preserve
 expiry durability. On restart, an unfinished confirmed snapshot becomes
 `interrupted`; this implementation does **not** automatically resume confirmed
 deletion. Request and confirm a new preview to recover eligible pending records.
+If the start response is lost, check the original job ID before taking any
+further action. A timeout does not establish that approval failed. Do not
+resubmit blindly or assume missing files prove bytes reclaimed by this job.
 Automatic continuation of eligible, durably approved deletions is the
 [RET-2 design](../CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs),
 still model only; preview protocol 3 does not enable it. Shutdown rejects new jobs,
