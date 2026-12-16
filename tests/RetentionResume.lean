@@ -123,10 +123,14 @@ def debt : Nat → List Bool → Nat
   | n, [] => n
   | n, ok :: xs => debt (if ok then n-1 else n) xs
 
-theorem enough_commits (xs : List Bool) (n : Nat) (h : n ≤ xs.count true) : debt n xs = 0 := by
+def commits : List Bool → Nat
+  | [] => 0
+  | b :: xs => (if b then 1 else 0) + commits xs
+
+theorem enough_commits (xs : List Bool) (n : Nat) (h : n ≤ commits xs) : debt n xs = 0 := by
   induction xs generalizing n with
-  | nil => simp_all [debt]
-  | cons b xs ih => cases b <;> simp [debt] <;> apply ih <;> simp at h <;> omega
+  | nil => simp_all [debt, commits]
+  | cons b xs ih => cases b <;> simp [debt] <;> apply ih <;> simp [commits] at h <;> omega
 
 -- Legacy interruption is permanent for this job, even across repeated claims.
 theorem legacy_interrupted {j t m a b} (legacy : a.disk = .legacy)
@@ -159,14 +163,18 @@ theorem replay_starves (n : Nat) (pos : 0 < n) (runs : List Nat)
     have h := short b (by simp)
     simp [replay, Nat.not_le.mpr h, ih (fun x hx => short x (by simp [hx]))]
 
+def capacity : List Nat → Nat
+  | [] => 0
+  | b :: bs => b + capacity bs
+
 theorem durable_progress (runs : List Nat) (n : Nat) :
-    remaining n runs = n - runs.sum := by
+    remaining n runs = n - capacity runs := by
   induction runs generalizing n with
-  | nil => simp [remaining]
-  | cons b bs ih => simp [remaining, ih, Nat.sub_sub]
+  | nil => simp [remaining, capacity]
+  | cons b bs ih => simp [remaining, capacity, ih, Nat.sub_sub]
 
 theorem single_replica_gap (n : Nat) (runs : List Nat) (pos : 0 < n)
-    (short : ∀ b ∈ runs, b < n) (enough : n ≤ runs.sum) :
+    (short : ∀ b ∈ runs, b < n) (enough : n ≤ capacity runs) :
     replay n runs = false ∧ remaining n runs = 0 := by
   exact ⟨replay_starves n pos runs short, by rw [durable_progress]; omega⟩
 
