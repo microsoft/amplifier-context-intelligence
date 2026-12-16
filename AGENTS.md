@@ -270,7 +270,9 @@ under its original scan deadline and ready expiry. Persist unconfirmed state in
 `current-preview.json`; keep `current-job.json` readable by the previous release.
 Do not reuse directory offsets after a remount or renew a deadline on restart.
 Confirmation must durably supersede the preview before acknowledgement or
-deletion. Unfinished confirmed jobs are interrupted on restart, NEVER auto-resumed.
+deletion. Legacy confirmed jobs stay interrupted. The approved design for
+new jobs requires automatic continuation under [RET-2](CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs);
+the existing runtime does not implement it.
 Public `completed` only after the final `_save` fully succeeds (stay
 `running`/`finalizing` until then); a post-replace
 directory fsync failure reports `failed` yet a reopen may still read the replaced
@@ -306,7 +308,7 @@ Tests: `uv run pytest tests/test_retention_scheduler.py tests/test_retention_cli
   an untrustworthy expiry lookup is a retryable storage fault, not a field to
   acknowledge as `$blob_error`. Bound backoff arithmetic before exponentiation.
   Retry checkpoint reads only on explicit admin request before decode/rewrite;
-  never resume confirmed deletion. Retain the disposable rollback and
+  a read retry cannot authorize deletion. Retain the disposable rollback and
   admission-to-drain regressions in `tests/integration/`.
 - Check refused preview diagnostics at the first `POST /admin/blobs/prune`,
   not just at startup. Log the checkpoint step and numeric errno, never request

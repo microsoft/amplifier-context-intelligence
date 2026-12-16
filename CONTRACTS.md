@@ -1,16 +1,17 @@
 # Context Intelligence Server contracts
 
-These are the boundaries behind the [product vision](VISION.md). **Current:**
-ING-1 and READ-1 summarize existing service commitments; RST-1 and RET-1
-govern restart. **Proposed:** RET-2 changes recovery, not access policy.
-The version on the accepted branch governs; review drafts and passing tests
-do not change it. For a deployed build consult that release's documentation.
+These are the boundaries behind the [product vision](VISION.md). ING-1
+and READ-1 cover ingestion and access. RST-1 applies throughout recovery.
+RET-2 is the approved product direction for new jobs. RET-1 describes the
+existing implementation and legacy compatibility, not the goal for new jobs.
+For deployed behavior consult the release documentation.
 
 ## ING-1 — Acceptance transfers responsibility
 
 Forwarders rely on ingestion to durably enqueue an event before responding
-`202 Accepted` to `POST /events`. The server then owns recovery of queued
-work, including after replacement. Graph visibility follows processing;
+`202 Accepted` to `POST /events`. After process replacement the server
+resumes eligible pending work from the surviving queue. The queue is not
+a backup of processed events. Graph visibility follows processing;
 acceptance promises neither immediate visibility nor unlimited retries.
 The drain worker can change batching without changing that handoff.
 
@@ -18,6 +19,11 @@ The drain worker can change batching without changing that handoff.
 Restart with a backlog, verify HTTP opens without waiting for it to empty,
 then follow a valid event through to a query with dependencies restored and
 no second POST. Acknowledging a failed enqueue breaks the promise.
+
+**Boundary case:** Start with an empty graph and an empty queue. Send one
+event from the middle of a session. Processing can create records referenced
+by that event; finding a session node does not establish that earlier events
+were restored. Restoring deleted history requires a separate source.
 
 ## READ-1 — Reading evidence is distinct from changing it
 
@@ -84,8 +90,8 @@ storage and compatibility limits.
 On a supported, persistent volume with one checkpoint writer per canonical
 blob root, a valid unconfirmed checkpoint resumes the same UUID, cutoff, and
 original scan deadline. Recovered `ready` state retains its original expiry.
-Neither recovery nor expiry authorizes deletion. Confirmed work is never
-resumed automatically. A preview is a live estimate: remount and crash
+Neither recovery nor expiry authorizes deletion. Legacy confirmed jobs
+stay interrupted after restart. A preview is a live estimate: remount and crash
 recovery may replay work after the last committed checkpoint.
 
 Unconfirmed jobs use `current-preview.json`. Preview and cancellation never
@@ -115,12 +121,14 @@ Check the abstract crash/space and startup model with
 `lean tests/RetentionCheckpoint.lean` (Lean 4.8.0, no extra packages). The model
 does not prove Python, filesystem behavior, or an end-to-end restart time.
 
-## RET-2 — Proposed replacement for RET-1 restart policy (review only)
+## RET-2 — Automatically resume eligible unfinished jobs
 
 **Design decision (2026-12-16):** The requester approved resuming explicitly
 confirmed **new-format** jobs after restart. This decision does not replace
 repository review or authorize a runtime change.
-RET-1 remains active pending adoption and the evidence below. Keep RET-1's
+**Delivery gap:** The runtime still follows RET-1. The target is to resume
+eligible previews and durably confirmed, started deletions automatically
+after each restart without a second confirmation. Keep RET-1's
 preview isolation, deadlines, compatibility and checkpoint size limits.
 Restart is not cancellation. Requiring a whole scan or apply within one
 replica lifetime can prevent reclamation indefinitely.
@@ -180,7 +188,7 @@ stage and exercise health, ingestion and queries before release. Compare boot
 and foreground latency and throughput with a no-recovery baseline under load.
 `lean tests/RetentionResume.lean` checks an abstract protocol, not the inventory,
 scheduler, storage guarantees or latency. Require evidence for those separately
-before adopting this proposal and updating the operator and contributor rules.
+before releasing the behavior and updating the operator instructions.
 
 ## Changing a shared promise
 
