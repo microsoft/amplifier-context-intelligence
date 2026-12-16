@@ -2,9 +2,10 @@
 
 These are the boundaries behind the [product vision](VISION.md). ING-1
 and READ-1 cover ingestion and access. RST-1 applies throughout recovery.
-RET-2 is the approved product direction for new jobs. RET-1 describes the
-implemented preview recovery and legacy compatibility. RET-2's confirmed-deletion
-recovery remains model only, not current runtime behavior.
+RET-1 describes default preview recovery and legacy compatibility. RET-2 describes
+the proposed new-job promise and the local, default-off protocol-4 runtime
+candidate submitted for review. Implementation and tests do not establish
+maintainer adoption, release approval or storage qualification.
 For deployed behavior consult the release documentation.
 
 ## ING-1 — Acceptance transfers responsibility
@@ -91,19 +92,21 @@ The retry does not reset job state, extend deadlines, or authorize deletion.
 
 ## RET-1 — Preview recovery is bounded and cannot authorize deletion
 
-Operators decide whether to apply. Retention owns recovery of the preview,
-not permission to repeat a deletion. Scan strategy is open within these
-storage and compatibility limits.
+Operators decide whether to apply. With `retention_resume` omitted/null (the
+default), retention owns recovery of the preview, not permission to repeat a
+deletion. This section describes that path; the explicit protocol-4 opt-in is
+described in RET-2. Scan strategy is open within these storage and compatibility limits.
 
 On a supported, persistent volume with one checkpoint writer per canonical
 blob root, a valid unconfirmed checkpoint resumes the same UUID, cutoff, and
 original scan deadline. Recovered `ready` state retains its original expiry.
-Neither recovery nor expiry authorizes deletion. All unfinished confirmed jobs
-still become `interrupted` after restart. This is a current implementation limit,
-not the RET-2 goal. A preview is a live estimate, not an immutable snapshot or
+Neither recovery nor expiry authorizes deletion. All unfinished legacy confirmed
+jobs become `interrupted` after restart, including when the RET-2 opt-in is
+configured; their approval is never migrated. A default-path preview is a live
+estimate, not an immutable snapshot or
 apply manifest; apply still rescans with fresh fingerprint checks.
 
-New unconfirmed jobs use protocol 3: `current-preview.json` plus the private
+New unconfirmed jobs by default use protocol 3: `current-preview.json` plus the private
 `preview-inventory.sqlite3`. The inventory deduplicates logical session/file
 names, including partial progress within a large session. A transaction commits
 names, counters, scan-window count, EOF and activity together. File keys belong
@@ -192,33 +195,104 @@ does not prove Python, filesystem behavior, or an end-to-end restart time.
 
 ## RET-2 — Automatically resume eligible unfinished jobs
 
-**Design decision (2026-12-16):** The requester approved resuming explicitly
-confirmed **new-format** jobs after restart. This decision does not replace
-repository review or authorize a runtime change.
-**Delivery boundary:** Protocol-3 unconfirmed-preview recovery implements the
-discovery/accounting portion described in RET-1. Automatic resumption of durably
-confirmed, started deletions is still **model only**. That remaining target
-requires no second confirmation after each eligible restart. Keep RET-1's
-preview isolation, deadlines, compatibility and separate checkpoint/inventory limits.
+**Review status:** The local implementation includes an explicit, **default-off
+protocol-4 candidate** for new jobs. It is proposed for review, not a statement of
+maintainer adoption or permission to enable it on production storage. The default
+remains RET-1: `Settings.retention_resume` is `None`. Enabling the candidate requires
+the complete storage qualification configuration below; neither a flag nor the
+local test suite certifies a filesystem. No Azure Files or ACA qualification is
+established here.
+
+The proposed promise requires no second confirmation after an eligible restart
+of the same durably approved job. Keep RET-1's preview isolation, original scan
+deadline, READY expiry, compatibility and separate checkpoint/inventory limits.
 Restart is not cancellation. Requiring a whole scan or apply within one
 replica lifetime can prevent reclamation indefinitely.
 
-### Decision requested from maintainers
+### Review scope and affected callers
 
 A replica stops after accepting a start but before the client receives its
-response. Today a confirmed job stays interrupted; starting over requires a
-new preview and confirmation. Repeating this cycle can prevent completion.
-For new-format jobs only, should a replacement finish the same authorized
-work without another start? Record the decision, scope and reviewed revision
-in the PR. The tradeoff is that deletion can continue after the operator
-disconnects, and the service must retain candidate evidence until settlement.
+response. On the default/legacy path, an abrupt replacement leaves a confirmed
+job interrupted; starting over requires a new preview and confirmation. The
+protocol-4 candidate instead continues compatible authorized work. Review that
+implementation, its limits and evidence; record the maintainer decision, scope
+and reviewed revision in the PR. The tradeoff is that deletion can continue after
+the operator disconnects, and candidate evidence must survive until settlement.
 
-Under the proposal, API and CLI callers inspect the original job ID after a
+API and CLI callers must inspect the original job ID after a
 lost response. Repeating a start cannot grant a second approval, extend the
 window or create another worker. Operators use acknowledged cancellation,
 not a restart, to stop further admissions. Storage writers and maintenance
 must coordinate so a replacement cannot be removed between validation and
 unlink. A single configured replica is not proof of exclusive ownership.
+
+### Local protocol-4 implementation boundary
+
+- **Opt-in qualification:** `retention_resume` accepts only profile
+  `linux-statx-qualified-v1`, `qualified: true`, a nonempty `volume_id` (at most
+  128 characters), and pinned `root_device`, `root_inode`, `root_birth_ns`.
+  Device may be zero; inode and birth time must be positive integers. The ID is
+  an operator label, not automatic provider identity. Root stat identity and real
+  Linux `STATX_BTIME` are revalidated; no birth-time fallback exists. External
+  evidence must establish non-reused file generations, durable SQLite/FULL and
+  directory synchronization, trusted UTC and exclusively cooperative in-process
+  writers. Advisory locks do not exclude an uncooperative or older writer.
+- **Authority:** `current-preview.json` remains an immutable admission anchor.
+  The private `retention-inventory.sqlite3`, schema 4, owns job state, sealed
+  membership, approval, cancellation and settlement. `current-job.json` remains
+  the legacy file, not a second v4 approval authority. A changed legacy-file hash
+  since admission fences v4 recovery. The root-side `.ci-retention-owner.lock`
+  adds nonblocking exclusive maintenance ownership to existing root/coordinator
+  locks and is held until real work settles. Never unlink either lock.
+- **Frozen work:** Discovery commits eligible candidates, full fingerprint,
+  birth time and accounting together, retaining candidates when temporary names
+  compact. READY seals membership and counters. Apply never scans for new members
+  or imports legacy expiry intents. It preserves changed generations; missing
+  pre-intent candidates and already-tombstoned pending candidates are skipped.
+  The public job stays `version: 1` and exposes `protocol_version: 4`,
+  `inventory_generation`, qualification, approval/activity anchors, `resume_count`
+  and `unresolved`; these are not server release versions.
+- **Approval/recovery:** Approval binds UUID, generation, cutoff, qualification
+  and approval time in SQLite before acknowledgement or deletion. It must commit
+  at `ready_at <= now < expires_ns`; the window is 900 seconds. An exact start
+  replay on a confirmed UUID only returns status. Supported, nonterminal jobs
+  recover under unchanged qualification and exclusive ownership at
+  `last_started_at <= last_active_at <= now <= last_active_at + 168h`.
+  Successful recovery commits new activity anchors and increments the confirmed
+  job's `resume_count`; committed progress also advances activity. Failed reads
+  or attempts do not. READY/scan expiry still applies to unconfirmed work only.
+  Stale/future activity interrupts the job, an expired READY becomes `cancelled`,
+  and an expired preview scan becomes `failed`. Malformed/incompatible state or
+  changed/disabled qualification leaves maintenance unavailable, not a free slot.
+- **Settlement/cancellation:** Per candidate, persist intent, then the existing
+  expiry tombstone, unlink and directory fsync, then settlement and accounting.
+  A crash between these commits may leave an absent post-intent file. The
+  implementation deliberately marks it `unresolved`, credits no bytes and ends
+  the job `interrupted` once remaining work settles. It does not infer a receipt
+  even from an expiry record. It therefore cannot promise unconditional
+  completion after arbitrary crashes or exactly-once filesystem operations.
+  Settled rows are not processed/counted twice. `completed` requires all members
+  settled and no unresolved work, but may include changed/skipped candidates;
+  callers must inspect the report. Cancel serializes after admitted I/O and
+  commits a terminal decision before acknowledgement, reconciling pending
+  intents without admitting new unlink work. Uncertain approval, cancellation
+  or apply commits close maintenance until restart and revalidation.
+- **Resources:** One background maintenance thread uses indexed pages of at most
+  32 candidates, a soft 10 ms admission budget and 50 ms yields. A running fsync
+  cannot be preempted. RET-1's 2 GiB database cap, 2 GiB + 16 MiB journal safety
+  bound, 16 KiB state bound and current-database-size + 16 MiB free-space
+  preflight also apply to v4. Candidates survive session compaction; terminal-job
+  candidate reclamation occurs in batches of at most 512 before new admission.
+  Space limits are not a guarantee that a multi-million-candidate job fits.
+- **Rollback:** Disabling the opt-in does not cancel or convert a saved v4 job;
+  the current reader preserves it and refuses pruning. Restore the same qualified
+  configuration/volume only after investigation, or durably cancel through a
+  supported reader before planned rollback. Older binaries must not be allowed
+  to prune this root. Returning readers revalidate all gates and legacy-file
+  precedence; no window resets. Historical-binary v4 downgrade/re-upgrade,
+  remount/power-loss durability, final-schema scale and actual ACA replacement
+  remain qualification work. See the concrete
+  [operator procedure](docs/service-setup.md#protocol-4--default-off-review-candidate).
 
 ### Proposed obligations
 
@@ -236,8 +310,9 @@ unlink. A single configured replica is not proof of exclusive ownership.
 - Commit progress and accounting together for bounded logical units, including
   inventory construction and large single sessions. Never trust directory
   offsets after remount. Retry transient faults without counting partial work
-  twice. Progress requires finite work and enough productive intervals before
-  the original deadline, not an uninterrupted replica.
+  twice. Preview progress requires finite work and enough productive intervals
+  before its original deadline, not an uninterrupted replica. Confirmed deletion
+  has no renewed READY or scan deadline, but still needs productive execution.
 - Only an explicit authorized start within 15 minutes of READY may commit
   approval. Before acknowledging or deleting, durably bind the job, cutoff,
   volume and inventory generation. Resume only that unfinished operation under
@@ -272,7 +347,7 @@ unlink. A single configured replica is not proof of exclusive ownership.
 **Example, not a new deadline:** A confirmed job resumes after six days,
 then again six days after that successful recovery, if otherwise eligible.
 A boot that only reads the record on day six leaves the job too old on day
-twelve. Under RET-1 neither restart resumes confirmed work.
+twelve. On the default/legacy path neither restart resumes confirmed work.
 
 **Model and its limits:** `tests/RetentionResume.lean` combines discovery, approval,
 settlement and scheduling. Its prefix-starvation counterexample shows why durable
@@ -280,16 +355,26 @@ deduplication alone cannot guarantee discovery across repeated identical short
 prefixes. Progress is conditional on fair discovery of unseen names, fair
 processing, finite work, enough productive time and a committed EOF traversal.
 The model's physical-generation and approved-deletion transitions do not establish
-Python refinement or change runtime approval/restart semantics.
+Python refinement or filesystem guarantees. The runtime candidate is tested
+separately; the proofs alone are not implementation or deployment evidence.
 
-**Before adoption:** Demonstrate repeated process kills before/after each durable
-transition, remount reordering, replacement, cancellation and downgrade/re-upgrade
-on disposable storage. Compare with uninterrupted results. Block each recovery
-stage and exercise health, ingestion and queries before release. Compare boot
-and foreground latency and throughput with a no-recovery baseline under load.
+**Checks and remaining acceptance:** `tests/test_retention_resume.py` exercises
+actual subprocess exits around seal/approval/intent/unlink/settlement/cancellation,
+eight successive settlement-boundary lifetimes, replacement preservation,
+observational start replay, inclusive activity boundaries, disabled-reader
+re-upgrade, legacy interruption, ENOSPC and maintenance-only failure gates.
+Its blocked-reader and three-pair foreground tests exercise HTTP readiness,
+event admission, blob readback and queries alongside recovery and deletion.
+These use disposable local storage and graph doubles, not Azure Files,
+historical release binaries or a production latency/throughput SLA. Keep measured
+results with the reviewed build; passing budgets do not mean zero performance cost.
+Before release, qualify remount/power-loss behavior, historical downgrade/re-upgrade,
+the final v4 schema at target scale and actual replica replacement on disposable
+equivalent infrastructure. Compare boot and foreground latency/throughput under load.
 `lean tests/RetentionResume.lean` checks an abstract protocol, not the inventory,
 scheduler, storage guarantees or latency. Require evidence for those separately
-before releasing the behavior and updating the operator instructions.
+before releasing or enabling the behavior; the operator instructions describe
+gates and limitations, not an authorization to enable it.
 
 ## Changing a shared promise
 

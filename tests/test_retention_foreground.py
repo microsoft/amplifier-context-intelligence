@@ -61,7 +61,7 @@ OPERATIONS = ("health", "status", "event_202", "event_to_blob", "query")
 
 
 @asynccontextmanager
-async def serving(root, state, monkeypatch):
+async def serving(root, state, monkeypatch, *, qualification=None):
     """Run the actual application lifespan; no socket or external DB is used."""
     settings = Settings(
         blob_path=str(root),
@@ -88,6 +88,7 @@ async def serving(root, state, monkeypatch):
             },
         },
         recovery={"enabled": False},
+        retention_resume=qualification,
     )
     # Fresh registries between trials: no carried-over counters, drainers,
     # locks or warmed queues. MonkeyPatch restores the global singleton too.

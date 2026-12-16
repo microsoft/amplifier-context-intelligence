@@ -65,6 +65,9 @@ def eligible(active: object, started: object, now: int) -> bool:
 
 
 class Inventory:
+    database = DATABASE
+    expected_schema: int | None = None
+
     def __init__(self, root: r.Root, fd: int, db: sqlite3.Connection):
         self.root, self.fd, self.db = root, fd, db
         self.changed = False
@@ -72,10 +75,11 @@ class Inventory:
         self._pending_loaded = False
         self._active: str | None = None
 
-    @staticmethod
+    @classmethod
     @contextmanager
-    def open(root: r.Root, *, create: bool = False) -> Iterator[Inventory]:
+    def open(cls, root: r.Root, *, create: bool = False) -> Iterator[Inventory]:
         # The caller holds the maintenance writer lease, not an upgraded flock.
+        database = cls.database
         if create:
             r._ensure_metadata(root)
         directory = os.open(r.METADATA, r._DIR, dir_fd=root.fd)
@@ -88,32 +92,41 @@ class Inventory:
             if create:
                 try:
                     descriptor = os.open(
-                        DATABASE, flags | os.O_CREAT | os.O_EXCL, 0o600,
+                        database, flags | os.O_CREAT | os.O_EXCL, 0o600,
                         dir_fd=directory,
                     )
                 except FileExistsError:
                     pass
             if descriptor is None:
-                descriptor = os.open(DATABASE, flags, dir_fd=directory)
+                descriptor = os.open(database, flags, dir_fd=directory)
             st = os.fstat(descriptor)
             if (
                 not r._regular(st) or st.st_uid != os.geteuid()
                 or st.st_mode & 0o077 or st.st_size > LIMIT
             ):
                 raise r.RetentionError("Unsafe preview inventory")
+            if cls.expected_schema is not None and st.st_size:
+                # Newer protocols may have different rollback semantics. Check
+                # the durable header before SQLite can replay a hot journal.
+                header = os.pread(descriptor, 100, 0)
+                if (
+                    len(header) != 100 or header[:16] != b"SQLite format 3\x00"
+                    or int.from_bytes(header[60:64], "big") != cls.expected_schema
+                ):
+                    raise r.RetentionError("Unsupported retention inventory protocol")
             # Guard sidecars before SQLite can perform hot-journal recovery.
-            for name in (DATABASE + "-journal", DATABASE + "-wal", DATABASE + "-shm"):
+            for name in (database + "-journal", database + "-wal", database + "-shm"):
                 try:
                     side = os.stat(name, dir_fd=directory, follow_symlinks=False)
                 except FileNotFoundError:
                     continue
                 if (
-                    name != DATABASE + "-journal"
+                    name != database + "-journal"
                     or not r._regular(side) or side.st_uid != os.geteuid()
                     or side.st_mode & 0o077 or side.st_size > LIMIT + HEADROOM
                 ):
                     raise r.RetentionError("Unsafe preview inventory sidecar")
-            path = root.path / r.METADATA / DATABASE
+            path = root.path / r.METADATA / database
             db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0)
             if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
                 raise r.RetentionError("Unsupported preview inventory journal mode")
@@ -123,12 +136,12 @@ class Inventory:
             page_size = db.execute("PRAGMA page_size").fetchone()[0]
             db.execute(f"PRAGMA max_page_count={LIMIT // page_size}")
             db.execute("BEGIN IMMEDIATE")
-            inventory = Inventory(root, directory, db)
+            inventory = cls(root, directory, db)
             inventory.headroom()
             yield inventory
             # A replaced private path must never be certified as our commit.
             r._check_private_dir(root, r.METADATA, directory)
-            if r._identity(os.stat(DATABASE, dir_fd=directory, follow_symlinks=False)) != r._identity(st):
+            if r._identity(os.stat(database, dir_fd=directory, follow_symlinks=False)) != r._identity(st):
                 raise r.RetentionError("Preview inventory was replaced")
             committing = True
             db.commit()

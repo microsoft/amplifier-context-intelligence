@@ -265,10 +265,11 @@ cancellation. Keep online EX batches bounded (32 candidates, ceiling 64), yield
 the lifetime shared flock or allow separate-process writers to bypass it. Online
 scan cookies require 64-bit Linux; offline mode stays portable. No descriptor or
 lease crosses a scan yield, and recovery pages filter at most 512 PRIMARY KEY
-rows in memory, not SQL-filtered full scans. Resume only the unconfirmed preview,
-under its original scan deadline and ready expiry. Persist unconfirmed state in
+rows in memory, not SQL-filtered full scans. With `retention_resume` omitted/null,
+resume only the unconfirmed preview, under its original scan deadline and ready
+expiry. Persist default-path unconfirmed state in
 `current-preview.json`; keep `current-job.json` readable by the previous release.
-New previews use protocol 3 and the separate private `preview-inventory.sqlite3`
+New previews by default use protocol 3 and the separate private `preview-inventory.sqlite3`
 (`preview_inventory.py`); it is not the expiry ledger or an apply manifest.
 Commit discovered names, counters, EOF and activity together; publish progress
 only after commit. Checkpoint EOF before reclaiming per-file rows in batches of
@@ -286,19 +287,63 @@ transient inventory units only after rollback, never an uncertain commit. Repeat
 prefix-only enumeration cannot guarantee progress: require discovery of unseen
 names and a committed EOF traversal before READY.
 Confirmation must durably supersede the preview before acknowledgement or
-deletion. All unfinished confirmed jobs still become interrupted on restart.
-The confirmed-deletion part of [RET-2](CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs)
-is model only; preview protocol 3 does not implement or authorize it.
-For RET-2 review, distinguish a committed start with a lost reply from a
-missing approval. Exercise both sides of each intent, unlink, settlement and
-cancellation boundary. Require evidence of generation protection through
-unlink, not just a prior fingerprint check. Absence is not a deletion receipt.
-Public `completed` only after the final `_save` fully succeeds (stay
+deletion. All unfinished **legacy** confirmed jobs become interrupted on restart,
+even when the new opt-in is configured; never migrate their approval.
+On that legacy path, public `completed` only after the final `_save` fully succeeds (stay
 `running`/`finalizing` until then); a post-replace
 directory fsync failure reports `failed` yet a reopen may still read the replaced
 terminal snapshot, an uncertain outcome that is not a durability guarantee. Shutdown
 must finish maintenance and drainers/real I/O before releasing external exclusion.
 Tests: `uv run pytest tests/test_preview_inventory.py tests/test_online_retention.py tests/test_retention_client.py -q`.
+
+[RET-2](CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs) now has a
+**default-off protocol-4 runtime candidate for review**, not maintainer adoption,
+release approval or storage qualification. `Settings.retention_resume` defaults
+to `None`; protocol 3 does not enable confirmed recovery. The only opt-in profile,
+`linux-statx-qualified-v1`, requires externally established SQLite/FULL and
+directory-fsync durability, non-reused device/inode/birth-time generations,
+trusted UTC, and exclusively cooperative in-process blob writers. Pin
+`volume_id`, `root_device`, `root_inode`, and `root_birth_ns` with the complete
+`RetentionResumeConfig`; `qualified: true` is an operator attestation, not a probe.
+Real Linux `STATX_BTIME` is mandatory, with no ctime-only fallback.
+**Azure Files/remount durability and actual ACA replacement are unqualified.**
+
+Protocol 4 keeps an immutable admission anchor in `current-preview.json` and
+authoritative job/approval/cancellation/settlement state in the separate
+`retention-inventory.sqlite3` (schema 4, `retention_inventory.py`); it never writes
+new-format approval into legacy `current-job.json`. Preserve the root-side
+`.ci-retention-owner.lock`, the existing root lock, all private metadata and
+SQLite journals. Revalidate pinned root identity and exclusive owner on mutation.
+Keep candidates when temporary discovery names compact; seal before READY.
+Approve once within the original 15 minutes, committing job/cutoff/generation/
+qualification together before acknowledgement or deletion. A repeated exact
+start on the confirmed UUID is observational only, never a new worker or renewal.
+Apply only sealed candidates, never a live rescan or imported legacy pending rows.
+Validate fingerprint and birth time through unlink under the same exclusive
+coordinator lease; the profile excludes other-process writers.
+
+Persist intent, then expiry tombstone, then unlink and directory fsync, then
+settlement/accounting. These are **not** one atomic filesystem/SQLite operation.
+Missing post-intent files settle unresolved with zero deletion credit; unresolved
+work ends `interrupted`, never `completed`. Changed replacements remain; settled
+rows are not counted again. Recovery commits activity before work, increments
+confirmed `resume_count`, and keeps the rolling inclusive 168-hour gate without
+renewing cutoff/approval. READY expiry gates only initial approval, not a confirmed
+job. Cancel serializes after admitted I/O and commits before acknowledgement;
+terminal decisions never revive. Disabled/changed qualification, incompatible
+state or changed legacy-confirmed anchor fences maintenance, not foreground I/O.
+Never clear metadata or repin identity to force recovery.
+
+Use one maintenance thread, indexed pages of at most 32 intent/pending candidates,
+a soft 10 ms batch admission budget and 50 ms yields; fsync is not preemptible.
+The 2 GiB inventory/journal-headroom limits also apply to v4, whose candidate rows
+survive session compaction and are reclaimed in batches of at most 512 before
+the next preview. No three-million-candidate qualification is established for
+the final v4 schema. Retain real process-exit boundary, repeated-lifetime,
+cancellation, compatibility, ENOSPC and foreground comparisons in
+`tests/test_retention_resume.py`; local graph-double tests and Lean models are not
+deployment evidence. Operator prerequisites, limits and rollback:
+`docs/service-setup.md` → "Protocol 4 — default-off review candidate".
 
 Nightly scheduling is an explicit online-only client opt-in:
 `blobs prune-scheduled --online --older-than 30d --server-url URL --admin-key-file PATH`.
