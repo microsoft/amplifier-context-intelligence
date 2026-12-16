@@ -49,6 +49,14 @@ from context_intelligence_server.retention_service import (
 from context_intelligence_server.routers.admin import require_admin, router
 
 
+@pytest.fixture(autouse=True)
+def legacy_preview_protocol(monkeypatch):
+    """Retain v2/v3 and legacy confirmation coverage after the v4 default."""
+    monkeypatch.setattr(
+        retention_service, "NEW_PREVIEW_PROTOCOL", retention_service.PREVIEW_VERSION
+    )
+
+
 def payload(root: Path, key: str = "old", session: str = "session") -> Path:
     file = root / session / "blobs" / f"{key}.json"
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -736,6 +744,7 @@ def _crash_preview_after_window(root: Path, *, completed_session: bool = False) 
     code = """
 import asyncio, json, os, sys
 from context_intelligence_server import blob_retention as r, retention_service as rs
+rs.NEW_PREVIEW_PROTOCOL = rs.PREVIEW_VERSION
 
 rs.PREVIEW_CHECKPOINT_SECONDS = 0
 scan = r.scan_window
@@ -2772,6 +2781,8 @@ def test_real_process_crash_leaves_durable_interrupted_job(tmp_path, boundary):
 import asyncio, os
 from context_intelligence_server import blob_retention as r
 from context_intelligence_server.retention_service import RetentionService
+from context_intelligence_server import retention_service as rs
+rs.NEW_PREVIEW_PROTOCOL = rs.PREVIEW_VERSION
 async def main():
     service = await RetentionService.open({str(tmp_path)!r})
     job = await service.preview("30d")

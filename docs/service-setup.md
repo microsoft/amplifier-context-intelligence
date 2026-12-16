@@ -11,15 +11,12 @@ integrated with the Amplifier CLI so sessions are automatically captured.
 ### Online: keep ingestion available
 
 Manual retention uses the server API. It does not set up an Azure job or run on a
-schedule. Check the coordination requirements below before applying.
-Platform compatibility is a deployment-owner check, not a
-storage qualification exercise to repeat at each run.
-The default (`retention_resume` omitted or `null`) is protocol-3 preview recovery
-with legacy confirmed-deletion semantics. A **default-off protocol-4 runtime
-candidate** is present for review; its separate
-[prerequisites and rollback limits](#protocol-4--default-off-review-candidate)
-are below. Its presence is not maintainer adoption, release approval, or Azure
-Files qualification.
+schedule. New online jobs automatically use **protocol 4**, including continuation
+of the same durably approved job after an eligible restart. No qualification
+block, enablement setting, volume label or manual identity configuration is needed.
+Existing protocol-2/3 previews and legacy confirmed jobs keep their original
+semantics; their approval is not upgraded. See
+[runtime checks and rollback limits](#protocol-4--automatic-continuation) below.
 
 ```bash
 context-intelligence-server blobs prune --online --older-than 30d
@@ -49,11 +46,11 @@ Redirects and ambient HTTP proxies are not used.
    it is `previewing`, counts are provisional. Only a `ready` result can be
    confirmed. Preview writes bounded private progress metadata, but does not read or
    delete blob payloads, write the expiry ledger, or touch graph or queue state.
-2. On the default path, read the **live estimate**, not an immutable file manifest.
-   The server freezes the cutoff and preview start time. Apply rescans that
-   cutoff; new, replaced, or changed files after preview are retained using
-   `ctime_ns` plus exact device/inode/size/mtime/ctime checks. Qualified protocol-4
-   jobs instead seal candidate generations before READY and never rescan on apply.
+2. New protocol-4 jobs seal candidate generations before READY and never rescan
+   on apply. The server freezes the cutoff and preview start time. Existing
+   protocol-2/3 previews remain **live estimates**: apply rescans their frozen
+   cutoff and retains new, replaced or changed files using `ctime_ns` plus exact
+   device/inode/size/mtime/ctime checks.
    Check the returned `preview_kind` and `protocol_version`, not just the server
    release number. Backward clock movement fails maintenance closed.
 3. For `--apply`, type exactly **`prune`** at a real terminal. There is no `--yes`.
@@ -75,7 +72,7 @@ Repeat `--server-url`/`--admin-key-file` with these commands when needed. Cached
 status includes root, cutoff, counts/errors, phase, scan windows, recovery rows,
 and at most five sample URIs. States are `previewing`, `ready`, `running`,
 `cancelling`, `completed`, `cancelled`, `failed`, and `interrupted`. Counts during
-default-path apply describe the rescan and actual deletion; they need not equal
+legacy apply describe the rescan and actual deletion; they need not equal
 the preview. Protocol-4 apply reports settled deletion, changed, skipped and
 unresolved outcomes for its sealed membership, not a rescan.
 
@@ -90,25 +87,30 @@ without restarting ingestion.
 
 A saved `previewing` job retains its UUID, cutoff and original 96-hour scan
 deadline; a saved `ready` job retains its original 15-minute confirmation expiry.
-New previews by default use **protocol 3**, with `current-preview.json` and the separate
-private `preview-inventory.sqlite3` under `root/.ci-blob-retention/`. The inventory
+New previews use **protocol 4**, with `current-preview.json` and the separate
+private `retention-inventory.sqlite3` under `root/.ci-blob-retention/`. Existing
+protocol-3 previews keep their `preview-inventory.sqlite3`. Discovery inventory
 records session/file names and cumulative observations, not payloads or permission
 to delete. It preserves partial progress even within one large session.
 Every replacement discards directory offsets, **including on the same mount**,
 then skips committed names without counting them again. Counts and scan windows
 may be recovered from an inventory commit newer than the JSON checkpoint.
-At session EOF, checkpointed cleanup reclaims at most 512 per-file rows per
-transaction before admitting another session. A crash during cleanup resumes
-cleanup, not discovery; after it finishes only a completed-session marker remains.
-READY requires a completed traversal, not merely a repeated count.
+At session EOF, checkpointed cleanup reclaims at most 512 temporary file-name
+rows per transaction before admitting another session. A crash during cleanup
+resumes cleanup, not discovery; after it finishes the temporary discovery inventory
+retains only a completed-session marker. Protocol 4 separately retains candidate generations
+through settlement. READY requires a completed traversal, not merely a repeated count.
 
 Recovery also requires supported formats, matching job/scope, nonregressing
 counters, and valid activity anchors in trusted UTC:
 `last_started_at <= last_active_at <= now <= last_active_at + 168h`.
 Exactly seven days qualifies. Only committed progress or a successful recovery
 transaction refreshes activity; a read, failed recovery or boot alone does not.
-The original 96-hour deadline and READY expiry still apply and are never renewed
-by this seven-day gate. Missing/future activity, corrupt/incompatible state or an
+For unconfirmed work the original 96-hour deadline and READY expiry still apply
+and are never renewed by this seven-day gate. Confirmed protocol-4 jobs retain
+their original approval; READY expiry does not limit their continuation.
+Protocol 4 interrupts work with missing, future or stale activity, cancels an
+expired READY and fails an expired scan. Corrupt/incompatible state or an
 uncertain recovery write leaves pruning unavailable, not an empty job slot.
 A durably `failed`, `interrupted` or `cancelled` preview is not automatically
 resumed. Keep checking the exact UUID; inspect the recovery diagnostic on `503`.
@@ -117,7 +119,8 @@ Existing **protocol-2** previews stay on their legacy path without an inventory
 upgrade: same-mount recovery uses their saved cursor, while changed-mount recovery
 rebuilds the estimate from completed sessions. Their scan-window counts can reset;
 `recovered_sessions` describes carried-forward completed sessions on that path,
-not v3 inventory progress.
+not inventory-backed progress. Protocol-3 previews also retain their existing
+recovery and live-rescan apply behavior; neither format is silently converted.
 
 Recovery needs enough productive time and enumeration that eventually reaches
 unseen names before the original deadline. Repeated short lifetimes seeing only
@@ -129,7 +132,7 @@ filesystem work can delay shutdown. A `404` is **not** proof of completion: the
 UUID is not current on that server. Verify the endpoint, server version and
 persistent state volume before deciding whether a new preview is needed.
 
-On the default/legacy path, a confirmed job reports `completed` (or `cancelled`/`failed`) only after its final
+On the legacy path, a confirmed job reports `completed` (or `cancelled`/`failed`) only after its final
 checkpoint has fully succeeded. While that last save is in flight, status stays
 `running` with phase `finalizing`, and cancelling during that window does not
 change the outcome. If the final save fails, the job reports `failed`. One narrow
@@ -149,8 +152,9 @@ server coordinates maintenance with its blob operations in bounded batches.
 Slow filesystem calls or `fsync` can still briefly delay blob writes. Online mode
 requires 64-bit Linux and a mounted filesystem that supports directory cookies,
 POSIX advisory locks, atomic rename/unlink, directory `fsync`, and SQLite
-rollback-journal durability. These are deployment compatibility requirements,
-not checks operators need to repeat before each run. Live scans may omit or
+rollback-journal durability. New protocol-4 jobs additionally check real Linux
+birth times automatically during maintenance, with no weaker fallback.
+These checks do not certify the provider's power-loss durability. Live scans may omit or
 revisit entries changed concurrently, so preview counts are estimates rather
 than a snapshot guarantee. Reopened directory cookies are not portable to macOS;
 use offline pruning there.
@@ -159,21 +163,21 @@ Do not run the offline prune command against the blob root while the server is
 running. The server holds a shared root lock; offline pruning requires the
 exclusive lock and should refuse until the server has stopped.
 
-On the default/legacy path, after confirmation the server saves a confirmed current-job snapshot in the
+On the legacy path, after confirmation the server saves a confirmed current-job snapshot in the
 private expiry directory **before** deletion. That durable confirmation
 supersedes the unconfirmed preview; apply checkpoints between batches.
 Journal-before-unlink and pinned-directory fsync-before-completion preserve
 expiry durability. On restart, an unfinished confirmed snapshot becomes
 `interrupted`; this path does **not** automatically resume confirmed deletion.
-Request and confirm a new preview to recover eligible pending records. Existing
-legacy approvals are never upgraded, even with the protocol-4 opt-in configured.
+Starting other work requires a new preview and confirmation. Protocol 4 does
+not import legacy pending expiry intents. Existing legacy approvals are never
+upgraded under the protocol-4 default.
 If the start response is lost, check the original job ID before taking any
 further action. A timeout does not establish that approval failed. Do not
 resubmit blindly or assume missing files prove bytes reclaimed by this job.
 Automatic continuation of eligible, durably approved **new-format** deletions is
-implemented only by the default-off
-[RET-2 candidate](../CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs);
-preview protocol 3 does not enable it. Shutdown rejects new jobs,
+the default [RET-2 behavior](../CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs);
+existing preview protocol 3 does not enable it. Shutdown rejects new jobs,
 finishes an admitted batch, quiesces drainers, waits for actual filesystem
 operations/maintenance-thread exit, and only then releases the lifetime flock.
 The state volume must survive a server restart or replacement.
@@ -191,10 +195,11 @@ batch/JSON headroom. This free-space check is not a reservation against other
 writers. JSON preview/staging files remain capped at 1 MiB each; confirmed
 snapshot/staging files remain capped at 64 KiB each. The expiry ledger is separate.
 
-Completed-session compaction lets later sessions reuse database pages; it does
-not promise that the database file shrinks or that every multi-million-file tree
-fits. Capacity depends on session count, file/name sizes in unfinished sessions,
-and SQLite high-water usage. One unusually large unfinished session can still
+Completed-session compaction lets later sessions reuse temporary discovery pages,
+but protocol 4 retains candidate rows through settlement. Compaction does not
+promise that the database file shrinks or that every multi-million-file tree
+fits. Capacity depends on candidate count, session count, file/name sizes in
+unfinished sessions, and SQLite high-water usage. One unusually large session can still
 hit the cap. Disk-full or size-limit failure stops maintenance rather than
 discarding names, advancing counters or publishing READY.
 
@@ -211,7 +216,7 @@ force continuation. Preserve a consistent copy of the **whole** metadata directo
 including any SQLite journal, through the approved backup/quiescence procedure;
 copying the database alone while it is active is not a recovery point.
 
-#### Preview upgrade and rollback
+#### Legacy preview upgrade and rollback
 
 Preview protocol 3, inventory schema 2 and the public job's `version: 1` are not
 server release numbers. The current reader still understands v2 previews but does
@@ -228,85 +233,39 @@ all original expiry/deadline, activity, identity and precedence checks; rollback
 does not reset any window. Never delete the expiry ledger or inventory to clear
 a preview, and never infer deletion approval from a protocol-3 inventory.
 
-#### Protocol 4 — default-off review candidate
+#### Protocol 4 — automatic continuation
 
-This section describes the local implementation, **not permission to enable it
-on production**. Keep `retention_resume` absent or `null` unless the responsible
-deployment owner has the reviewed build and has independently established the
-following prerequisites on disposable equivalent storage:
+Protocol 4 is automatic for new online jobs using the existing configuration and
+CLI/API. It does not automatically start a prune or grant approval. An explicit
+authorized confirmation is still required once for each new job.
 
-1. **64-bit Linux and real `STATX_BTIME`.** The libc/kernel/filesystem must supply
-   positive birth times for the root and payloads. No ctime-only or inode-only
-   fallback exists. Device/inode/birth-time generations must be stable and
-   non-reused across the intended replacement/remount lifecycle.
-2. **Durability and capacity.** Establish working advisory locks, atomic namespace
-   operations, directory `fsync`, SQLite DELETE rollback journaling with
-   `synchronous=FULL`, and crash/power-loss recovery. Keep a trusted UTC clock.
-   Preserve the canonical root and private metadata on persistent storage.
-   Observe the database/journal/headroom limits above. Unlike v3's compacted
-   discovery names, v4 retains all candidate records through settlement; a
-   three-million-name preview experiment does not qualify the final v4 schema.
-3. **Cooperative writers only.** Exactly one retention-capable server may own this
-   root, and every online writer must use its in-process canonical-root
-   coordinator. Other-process writers, old servers and direct file edits are
-   outside this profile even if they take a shared root flock. Keep the namespace
-   stable. The new nonblocking exclusive `root/.ci-retention-owner.lock` prevents
-   a second qualified maintenance owner; it does not fence arbitrary writers.
-   Never unlink it or `root/.ci-blob-retention.lock`.
-4. **Pinned identity and evidence.** Retain the build, operator-selected volume
-   label, mount configuration, observed root identity and qualification results.
-   A label is not a provider-attested volume identity. A remount that changes
-   device/inode/birth time blocks pruning. Do not repin values, relabel the volume
-   or edit saved state merely to force an old job to resume.
+**What the server actually checks:** At maintenance admission it observes the
+root's device and inode with `fstat` and positive birth time with Linux
+`STATX_BTIME`. It persists these three integers as `storage_identity`
+(`root_device`, `root_inode`, `root_birth_ns`), not as operator-entered settings.
+Recovery compares the saved identity with the actual root. Each inventory
+mutation rechecks root identity and exclusive ownership; sealed payloads bind
+their full fingerprint and birth time through unlink. There is no ctime-only
+or inode-only fallback.
 
-**Azure Files, remount/power-loss durability and actual ACA replacement are not
-qualified by the local tests.** `qualified: true` records an external operator
-attestation; it neither tests storage nor makes an unsupported mount safe.
+Missing birth-time support, a changed root generation or an unavailable owner
+lock refuses pruning; it does not add an HTTP startup requirement. Checkpoint
+reads, decoding, inventory recovery, generation checks and continuation run on
+the background maintenance path. `/health` and `/status` do not wait for them.
+The prune API returns `503` while restoring or after failed recovery, not a free
+job slot. Existing core startup requirements still apply. If the expiry ledger
+itself cannot be trusted, affected blob publication waits while events remain
+queued; an optional checkpoint fault alone must not stop ordinary writes.
 
-The conservative configuration is:
-
-```yaml
-retention_resume: null
-```
-
-For an independently qualified review environment only, the complete opt-in
-mapping has this shape. Replace angle-bracket identity placeholders with the
-observed **integers**, not strings; the template is not a runnable configuration:
-
-```yaml
-retention_resume:
-  storage_profile: linux-statx-qualified-v1
-  qualified: true
-  volume_id: "<operator-volume-label>"
-  root_device: <observed-st_dev>
-  root_inode: <observed-st_ino>
-  root_birth_ns: <observed-statx-birth-ns>
-```
-
-`volume_id` must be nonempty and at most 128 characters; device is nonnegative,
-inode and birth time are positive. From the candidate checkout and its installed
-environment, this read-only observation prints the three numeric root values
-for an **existing** root; it does not create storage or qualify it:
-
-```bash
-uv run python - /path/to/existing/disposable/blobs <<'PY'
-import os
-import sys
-from context_intelligence_server.blob_retention import Root
-from context_intelligence_server.retention_inventory import birth_ns
-
-with Root(sys.argv[1]) as root:
-    st = os.fstat(root.fd)
-    print(f"root_device: {st.st_dev}")
-    print(f"root_inode: {st.st_ino}")
-    print(f"root_birth_ns: {birth_ns(root.fd)}")
-PY
-```
-
-Do not change a live deployment just to collect these values. Apply reviewed
-configuration only through its normal service manager; never launch a second
-server. Configuring the candidate affects **new previews**, not existing v2/v3
-jobs or legacy approval.
+These identity checks are not provider certification or a power-loss test.
+Persistent state, SQLite/FULL and directory-fsync semantics, a trusted UTC clock
+and cooperative writers remain necessary. Exactly one retention-capable server
+must own the root, with online writers using its in-process coordinator.
+The nonblocking exclusive `root/.ci-retention-owner.lock` excludes a second
+maintenance owner, not arbitrary external file edits or older writers.
+Never unlink it or `root/.ci-blob-retention.lock`, change saved identity, or
+remove private state to force continuation. A remount that changes the observed
+generation closes pruning rather than silently adopting the new identity.
 
 **What changes for a v4 job:**
 
@@ -315,7 +274,7 @@ jobs or legacy approval.
   membership, durable approval, cancellation and settlement. Legacy
   `current-job.json` is not updated with v4 approval. The public job remains
   `version: 1`; inspect `protocol_version: 4`, `inventory_generation`,
-  `storage_qualification`, `approved_at`, activity anchors, `resume_count` and
+  `storage_identity`, `approved_at`, activity anchors, `resume_count` and
   `unresolved`.
 - Before admitting a successor, the worker reclaims terminal candidate rows and
   temporary names in batches of at most 512. A temporary `admission` receipt
@@ -325,12 +284,12 @@ jobs or legacy approval.
   without a valid receipt blocks maintenance; preserve both files for diagnosis.
 - The same online CLI/API and explicit `prune` confirmation apply. Approval must
   commit within `ready_at <= now < expires_ns` (900 seconds); the job/cutoff/
-  generation/qualification are committed together before acknowledgement or
+  generation/storage identity are committed together before acknowledgement or
   deletion. A lost reply must be investigated by querying the original UUID.
   An exact API start replay for that confirmed UUID returns existing status
   without renewing approval/activity or creating a worker; it is not a new apply.
-- Recovery resumes only the same compatible nonterminal job under unchanged
-  qualification, valid approval and exclusive ownership. The inclusive gate is
+- Recovery resumes only the same compatible nonterminal job under matching
+  observed root identity, valid approval and exclusive ownership. The inclusive gate is
   `last_started_at <= last_active_at <= now <= last_active_at + 168h`.
   Successful recovery commits fresh activity anchors and increments the confirmed
   job's `resume_count`; committed progress also advances activity. Reads, failed
@@ -362,31 +321,29 @@ jobs or legacy approval.
 
 **Failure and rollback checks:**
 
-1. Keep the exact UUID, reviewed build, qualification, frozen cutoff/generation,
-   approval/activity anchors, last report and sanitized diagnostics. `503` while
+1. Keep the exact UUID, server build, observed storage identity, frozen
+   cutoff/generation, approval/activity anchors, last report and sanitized diagnostics. `503` while
    restoring or after an uncertain commit is not a missing job or a new slot.
-   Malformed/incompatible approval, unknown protocol/schema, disabled/changed
-   qualification, changed root identity or a superseding legacy confirmed file
-   blocks pruning without deliberately stopping ingestion. An unavailable expiry
-   ledger can still delay affected blob publication as described above.
+   Malformed/incompatible approval, unknown protocol/schema, unavailable birth-time
+   checks, changed root identity or a superseding legacy confirmed file
+   blocks pruning without stopping HTTP startup or unrelated ingestion. An
+   unavailable expiry ledger can still delay affected blob publication as described above.
 2. For a planned rollback, pause scheduling/new retention requests, explicitly
-   cancel any active job through a supported qualified reader, and observe its
+   cancel any active job through a protocol-4 reader, and observe its
    durable terminal state. Use the normal service manager to quiesce that reader
    and settle actual filesystem work. Preserve both root locks and a consistent
    copy of the **whole** private metadata directory, including SQLite journals;
    do not copy only a live database.
-3. Setting `retention_resume: null` is **not cancellation or migration**. The
-   current default-off reader preserves an existing v4 anchor and refuses
-   pruning, including for terminal v4 history. Cancellation does not remove that
-   compatibility fence. An older binary may serve ingestion but must not run
+3. There is no configuration switch to disable or migrate a v4 job. An older
+   binary may serve ingestion but must not run
    retention on this root; historical-binary v4 rollback safety is not established.
    `/status` alone proves neither job compatibility nor safe pruning.
-4. Re-enabling the **same** supported qualified configuration may automatically
-   resume an eligible running job. Revalidate the volume, unchanged approval/
-   generation, legacy-file precedence and activity before doing so. Failed
+4. Returning to a protocol-4 reader automatically resumes an eligible running
+   job only after runtime revalidation of root identity, unchanged approval/
+   generation, legacy-file precedence and activity. Failed
    readers do not extend the seven-day window; stale work becomes `interrupted`.
    Terminal jobs never resume. Unsupported state must remain untouched; no
-   JSON edits, database repair/vacuum, metadata removal or identity repinning to
+   JSON edits, database repair/vacuum, metadata removal or identity edits to
    bypass these checks. There is no automatic conversion to a legacy job.
 
 #### Disposable recovery verification
@@ -405,10 +362,15 @@ lean tests/RetentionResume.lean
 Protocol-4 tests add actual process exits around seal, approval, intent, unlink,
 settlement and cancellation, eight successive settlement-boundary lifetimes,
 replacement protection, lost-response replay, activity boundaries, legacy
-interruption, disabled-reader re-upgrade, ENOSPC and maintenance-only fault gates.
+interruption, unavailable-generation recovery, ENOSPC and maintenance-only fault gates.
 Their blocked-reader and three-pair load comparisons include active deletion.
 An unlink-to-settlement crash is expected to end unresolved, not to claim success.
-These are not separately deployed historical-binary compatibility tests.
+The cross-release fixture additionally starts actual release 6.13.0 source to
+persist a legacy confirmation, exits before deletion, then starts the new server
+twice with unchanged configuration. It checks `/health` and `/status`, unchanged
+payloads, legacy interruption, and prune-only failure for truncated JSON and
+malformed reports. It also checks rollback availability over a new preview;
+this is not full historical-binary v4 downgrade/re-upgrade coverage.
 
 Protocol-3 inventory tests cover cumulative short-lived and SIGKILL replacements, reordered
 enumeration, a large single session, transaction/EOF/READY crash cuts, retry after
@@ -421,11 +383,11 @@ These ASGI tests use disposable local storage and graph doubles, not real Neo4j
 throughput, transport, Azure Files qualification or deployment startup. The
 rollback test needs its pinned previous-release commit in local Git history.
 Lean checks abstract assumptions/transitions, not Python refinement or filesystem
-guarantees. Runtime tests are separate evidence, not proof refinement. Before
-release/enablement, qualify final-schema candidate scale, remount/power-loss
-durability, historical-binary downgrade/re-upgrade and actual replica replacement
-on disposable equivalent infrastructure. Passing local foreground budgets does
-not mean zero throughput impact or establish a production SLA.
+guarantees. Runtime tests are separate evidence, not proof refinement. Final-schema
+target scale, remount/power-loss durability and actual ACA replacement are not
+established by these local tests; this evidence limit does not add a manual
+qualification or configuration gate. Passing local foreground budgets does not
+mean zero throughput impact or establish a production SLA.
 
 ### Nightly online pruning — explicit unattended opt-in
 
@@ -433,8 +395,8 @@ For Azure, use the separate
 [Azure scheduled blob retention runbook](azure-deployment.md#azure-scheduled-blob-retention--explicit-opt-in):
 its example is 03:00 UTC with an explicit operator-selected `60d` policy, not the
 local timer below. The current v1 platform job-provisioning path is unverified,
-credential bootstrap is external, and Azure Files must be qualified before
-production apply. Neither the API nor the client installs a schedule or refreshes
+credential bootstrap is external, and local recovery tests do not establish Azure
+Files durability. Neither the API nor the client installs a schedule or refreshes
 Entra credentials.
 
 `blobs prune-scheduled` is the **only unattended apply command**. Existing

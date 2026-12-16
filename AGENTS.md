@@ -265,11 +265,12 @@ cancellation. Keep online EX batches bounded (32 candidates, ceiling 64), yield
 the lifetime shared flock or allow separate-process writers to bypass it. Online
 scan cookies require 64-bit Linux; offline mode stays portable. No descriptor or
 lease crosses a scan yield, and recovery pages filter at most 512 PRIMARY KEY
-rows in memory, not SQL-filtered full scans. With `retention_resume` omitted/null,
-resume only the unconfirmed preview, under its original scan deadline and ready
-expiry. Persist default-path unconfirmed state in
+rows in memory, not SQL-filtered full scans. New online jobs use protocol 4
+automatically, without a retention configuration block. Existing protocol-2/3
+jobs retain their original semantics: resume only the unconfirmed preview,
+under its original scan deadline and ready expiry. Persist unconfirmed state in
 `current-preview.json`; keep `current-job.json` readable by the previous release.
-New previews by default use protocol 3 and the separate private `preview-inventory.sqlite3`
+Legacy protocol-3 previews use the separate private `preview-inventory.sqlite3`
 (`preview_inventory.py`); it is not the expiry ledger or an apply manifest.
 Commit discovered names, counters, EOF and activity together; publish progress
 only after commit. Checkpoint EOF before reclaiming per-file rows in batches of
@@ -287,8 +288,8 @@ transient inventory units only after rollback, never an uncertain commit. Repeat
 prefix-only enumeration cannot guarantee progress: require discovery of unseen
 names and a committed EOF traversal before READY.
 Confirmation must durably supersede the preview before acknowledgement or
-deletion. All unfinished **legacy** confirmed jobs become interrupted on restart,
-even when the new opt-in is configured; never migrate their approval.
+deletion. All unfinished **legacy** confirmed jobs become interrupted on restart;
+the new default never migrates their approval.
 On that legacy path, public `completed` only after the final `_save` fully succeeds (stay
 `running`/`finalizing` until then); a post-replace
 directory fsync failure reports `failed` yet a reopen may still read the replaced
@@ -296,31 +297,31 @@ terminal snapshot, an uncertain outcome that is not a durability guarantee. Shut
 must finish maintenance and drainers/real I/O before releasing external exclusion.
 Tests: `uv run pytest tests/test_preview_inventory.py tests/test_online_retention.py tests/test_retention_client.py -q`.
 
-[RET-2](CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs) now has a
-**default-off protocol-4 runtime candidate for review**, not maintainer adoption,
-release approval or storage qualification. `Settings.retention_resume` defaults
-to `None`; protocol 3 does not enable confirmed recovery. The only opt-in profile,
-`linux-statx-qualified-v1`, requires externally established SQLite/FULL and
-directory-fsync durability, non-reused device/inode/birth-time generations,
-trusted UTC, and exclusively cooperative in-process blob writers. Pin
-`volume_id`, `root_device`, `root_inode`, and `root_birth_ns` with the complete
-`RetentionResumeConfig`; `qualified: true` is an operator attestation, not a probe.
-Real Linux `STATX_BTIME` is mandatory, with no ctime-only fallback.
-**Azure Files/remount durability and actual ACA replacement are unqualified.**
+[RET-2](CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs) is the
+default for new online jobs. Do not add manual qualification, provider labels,
+identity pinning or an enablement setting. At maintenance admission the server
+observes the root's device, inode and real Linux `STATX_BTIME`, persists them as
+`storage_identity`, and revalidates that generation on recovery and mutation.
+Payload birth time plus the full fingerprint protects sealed candidates.
+There is no ctime-only fallback. Missing birth times, changed identity or
+unavailable maintenance ownership must fail pruning closed, not crash HTTP
+startup or disable unrelated foreground I/O. Runtime identity checks detect
+mismatches; they do not certify provider durability or arbitrary external writers.
 
 Protocol 4 keeps an immutable admission anchor in `current-preview.json` and
 authoritative job/approval/cancellation/settlement state in the separate
 `retention-inventory.sqlite3` (schema 4, `retention_inventory.py`); it never writes
 new-format approval into legacy `current-job.json`. Preserve the root-side
 `.ci-retention-owner.lock`, the existing root lock, all private metadata and
-SQLite journals. Revalidate pinned root identity and exclusive owner on mutation.
+SQLite journals. Revalidate the observed root identity and exclusive owner on mutation.
 Keep candidates when temporary discovery names compact; seal before READY.
 Approve once within the original 15 minutes, committing job/cutoff/generation/
-qualification together before acknowledgement or deletion. A repeated exact
+storage identity together before acknowledgement or deletion. A repeated exact
 start on the confirmed UUID is observational only, never a new worker or renewal.
 Apply only sealed candidates, never a live rescan or imported legacy pending rows.
 Validate fingerprint and birth time through unlink under the same exclusive
-coordinator lease; the profile excludes other-process writers.
+coordinator lease. Online writers must use the same in-process coordinator;
+advisory root locks alone do not exclude arbitrary external writers.
 
 Persist intent, then expiry tombstone, then unlink and directory fsync, then
 settlement/accounting. These are **not** one atomic filesystem/SQLite operation.
@@ -330,20 +331,23 @@ rows are not counted again. Recovery commits activity before work, increments
 confirmed `resume_count`, and keeps the rolling inclusive 168-hour gate without
 renewing cutoff/approval. READY expiry gates only initial approval, not a confirmed
 job. Cancel serializes after admitted I/O and commits before acknowledgement;
-terminal decisions never revive. Disabled/changed qualification, incompatible
-state or changed legacy-confirmed anchor fences maintenance, not foreground I/O.
-Never clear metadata or repin identity to force recovery.
+terminal decisions never revive. Unavailable generation checks, changed root
+identity, incompatible state or a changed legacy-confirmed anchor fence
+maintenance, not foreground I/O. Never clear metadata or edit identity to force
+recovery.
 
 Use one maintenance thread, indexed pages of at most 32 intent/pending candidates,
 a soft 10 ms batch admission budget and 50 ms yields; fsync is not preemptible.
 The 2 GiB inventory/journal-headroom limits also apply to v4, whose candidate rows
 survive session compaction and are reclaimed in batches of at most 512 before
-the next preview. No three-million-candidate qualification is established for
-the final v4 schema. Retain real process-exit boundary, repeated-lifetime,
+the next preview. Before publishing a successor's JSON anchor, commit an admission
+handoff with the inventory and prior terminal decision. Recovery may finish that
+exact handoff, never infer a successor from mismatched IDs. Retain real
+process-exit boundary, repeated-lifetime,
 cancellation, compatibility, ENOSPC and foreground comparisons in
 `tests/test_retention_resume.py`; local graph-double tests and Lean models are not
-deployment evidence. Operator prerequisites, limits and rollback:
-`docs/service-setup.md` → "Protocol 4 — default-off review candidate".
+deployment evidence. Runtime checks, limits and rollback:
+`docs/service-setup.md` → "Protocol 4 — automatic continuation".
 
 Nightly scheduling is an explicit online-only client opt-in:
 `blobs prune-scheduled --online --older-than 30d --server-url URL --admin-key-file PATH`.

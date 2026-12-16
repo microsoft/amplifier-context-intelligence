@@ -1,9 +1,9 @@
-"""Opt-in RET-2 sealed inventory and transactional logical accounting.
+"""RET-2 sealed inventory and transactional logical accounting.
 
 The JSON preview is only an admission anchor. This separate database owns v4
 state, approval, cancellation and settlement. It never imports pending expiry
 rows or discovers apply work from a live scan. Missing post-intent files are
-unresolved, not receipts. Storage qualification is an explicit external gate.
+unresolved, not receipts. Observed generations are not storage certification.
 """
 
 from __future__ import annotations
@@ -59,22 +59,32 @@ def birth_ns(fd: int, name: str = "") -> int:
         raise OSError(ctypes.get_errno(), "statx failed")
     value = result.btime.seconds * 10**9 + result.btime.nanos
     if not result.mask & 0x800 or value <= 0:
-        raise r.RetentionError("Storage does not supply a qualified birth-time generation")
+        raise r.RetentionError("Storage does not supply a birth-time generation")
     return value
 
 
-def validate_volume(root: r.Root, qualification: dict) -> None:
+def volume_identity(root: r.Root) -> dict:
+    """Observe the root generation, without claiming provider durability."""
+    st = os.fstat(root.fd)
+    identity = {
+        "root_device": st.st_dev,
+        "root_inode": st.st_ino,
+        "root_birth_ns": birth_ns(root.fd),
+    }
+    root.check()
+    return identity
+
+
+def validate_volume(root: r.Root, identity: dict) -> None:
     if (
-        qualification.get("storage_profile") != "linux-statx-qualified-v1"
-        or qualification.get("qualified") is not True
-        or not isinstance(qualification.get("volume_id"), str)
-        or not qualification["volume_id"]
-        or r._identity(os.fstat(root.fd)) != (
-            qualification.get("root_device"), qualification.get("root_inode"),
-        )
-        or birth_ns(root.fd) != qualification.get("root_birth_ns")
+        not isinstance(identity, dict)
+        or set(identity) != {"root_device", "root_inode", "root_birth_ns"}
+        or any(type(v) is not int for v in identity.values())
+        or identity["root_device"] < 0 or identity["root_inode"] <= 0
+        or identity["root_birth_ns"] <= 0
+        or volume_identity(root) != identity
     ):
-        raise r.RetentionError("RET-2 storage qualification or volume identity mismatch")
+        raise r.RetentionError("RET-2 root generation mismatch")
     root.check()
 
 
@@ -128,7 +138,7 @@ class Inventory(pi.Inventory):
             "identity": self.identity(job), "report": asdict(report),
             "windows": 0, "done": False, "cleaning": None,
             "last_active_at": now, "last_started_at": now,
-            "qualification": job["storage_qualification"],
+            "storage_identity": job["storage_identity"],
             "sealed": False, "generation": job["inventory_generation"],
             "candidate_count": 0, "candidate_bytes": 0, "candidate_allocated": 0,
             "job": job, "approval": None,
@@ -142,11 +152,11 @@ class Inventory(pi.Inventory):
             live = state["job"]
             if (
                 state["protocol"] != PROTOCOL
-                or state["qualification"] != job["storage_qualification"]
+                or state["storage_identity"] != job["storage_identity"]
                 or state["generation"] != job["inventory_generation"]
                 or self.identity(live) != self.identity(job)
                 or live["inventory_generation"] != state["generation"]
-                or live["storage_qualification"] != state["qualification"]
+                or live["storage_identity"] != state["storage_identity"]
                 or type(state["sealed"]) is not bool
                 or any(type(state[k]) is not int or state[k] < 0 for k in (
                     "candidate_count", "candidate_bytes", "candidate_allocated",
@@ -176,7 +186,7 @@ class Inventory(pi.Inventory):
                     auth != {
                         "id": live["id"], "generation": state["generation"],
                         "cutoff_ns": live["cutoff_ns"],
-                        "qualification": state["qualification"],
+                        "storage_identity": state["storage_identity"],
                         "approved_at": live["approved_at"],
                     }
                     or not live["ready_at"] <= live["approved_at"] < live["expires_ns"]

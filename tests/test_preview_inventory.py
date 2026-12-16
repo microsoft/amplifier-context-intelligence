@@ -29,6 +29,12 @@ from context_intelligence_server.utils import fold_name
 DAY = 86400 * 10**9
 
 
+@pytest.fixture(autouse=True)
+def legacy_preview_protocol(monkeypatch):
+    """Keep exercising state written by the previously shipped v3 server."""
+    monkeypatch.setattr(rs, "NEW_PREVIEW_PROTOCOL", rs.PREVIEW_VERSION)
+
+
 def tree(root, sessions=1, files=83):
     result = {}
     old = time.time_ns() - 90 * DAY
@@ -277,6 +283,8 @@ import asyncio, os, sys
 from contextlib import contextmanager
 from context_intelligence_server import preview_inventory as pi
 from context_intelligence_server.retention_service import RetentionService
+from context_intelligence_server import retention_service as rs
+rs.NEW_PREVIEW_PROTOCOL = rs.PREVIEW_VERSION
 
 async def run():
     service = await RetentionService.open(sys.argv[1], resume=False)
@@ -354,6 +362,7 @@ from context_intelligence_server import blob_retention as r
 from context_intelligence_server import retention_service as rs
 
 generation = int(sys.argv[2])
+rs.NEW_PREVIEW_PROTOCOL = rs.PREVIEW_VERSION
 rs.RetentionService._mount_token = staticmethod(lambda fd: f"replacement-{generation}")
 @contextmanager
 def reordered(fd, cookie):
@@ -586,6 +595,7 @@ from context_intelligence_server import preview_inventory as pi
 from context_intelligence_server import retention_service as rs
 
 async def run():
+    rs.NEW_PREVIEW_PROTOCOL = rs.PREVIEW_VERSION
     service = await rs.RetentionService.open(sys.argv[1], resume=False)
     assert service._cursor.root_cookie == service._cursor.session_cookie == 0
     def forbidden(*args, **kwargs):

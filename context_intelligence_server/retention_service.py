@@ -25,7 +25,6 @@ from typing import TypeVar
 from context_intelligence_server import blob_retention as r
 from context_intelligence_server import preview_inventory as pi
 from context_intelligence_server import retention_inventory as ri
-from context_intelligence_server.config import RetentionResumeConfig
 from context_intelligence_server.blob_coordination import (
     coordinator_for,
     wait_filesystem,
@@ -41,6 +40,7 @@ PREVIEW_VERSION = 3
 LEGACY_PREVIEW_VERSION = 2
 PREVIEW_VERSIONS = (LEGACY_PREVIEW_VERSION, PREVIEW_VERSION)
 INVENTORY_VERSIONS = (PREVIEW_VERSION, ri.PROTOCOL)
+NEW_PREVIEW_PROTOCOL = ri.PROTOCOL
 PREVIEW_MAX_NS = 96 * 60 * 60 * 10**9
 PREVIEW_CHECKPOINT_SECONDS = 30
 READY_NS = 15 * 60 * 10**9
@@ -86,9 +86,7 @@ class RetentionService:
     cancel or shutdown stops it, between fully durable admitted batches.
     """
 
-    def __init__(
-        self, path: Path | str, *, qualification: RetentionResumeConfig | None = None
-    ):
+    def __init__(self, path: Path | str):
         # Canonical before creation, so coordinator, lock and snapshot root agree.
         self.path = Path(path).expanduser().resolve()
         self.executor = ThreadPoolExecutor(
@@ -120,16 +118,15 @@ class RetentionService:
         self._load_phase = ("verify_root", r.LOCK)
         self._read_retryable = False
         self._preview_protocol = PREVIEW_VERSION
-        self._qualification = None if qualification is None else qualification.model_dump()
+        self._root_generation: dict | None = None
         self._owner_fd: int | None = None
         self._ret2_state: dict | None = None
 
     @classmethod
     async def open(
         cls, path: Path | str, *, resume: bool = True, defer_load: bool = False,
-        qualification: RetentionResumeConfig | None = None,
     ) -> RetentionService:
-        service = cls(path, qualification=qualification)
+        service = cls(path)
         try:
             await service._work(service._initialize, coordinated=False)
             if not defer_load:
@@ -245,17 +242,16 @@ class RetentionService:
         ):
             raise r.RetentionError("Blob-retention lock was replaced")
         self._mount = self._mount_token(lock.root.fd)
-        if self._qualification is not None:
-            self._acquire_ret2_owner(lock.root)
         self._load()
 
     def _acquire_ret2_owner(self, root: r.Root) -> None:
-        assert self._qualification is not None
-        ri.validate_volume(root, self._qualification)
+        if self._root_generation is None:
+            self._root_generation = ri.volume_identity(root)
+        ri.validate_volume(root, self._root_generation)
         if self._owner_fd is not None:
             return
         fd = os.open(
-            ri.OWNER, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            ri.OWNER, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
             0o600, dir_fd=root.fd,
         )
         try:
@@ -274,17 +270,16 @@ class RetentionService:
     @contextmanager
     def _ret2_inventory(self, *, create: bool = False) -> Iterator[ri.Inventory]:
         """Every v4 mutation rechecks pinned volume and exclusive ownership."""
-        if self._qualification is None or self._owner_fd is None:
-            raise r.RetentionError("RET-2 requires explicit qualified storage configuration")
         with r.Root(self.path) as root:
-            ri.validate_volume(root, self._qualification)
+            self._acquire_ret2_owner(root)
+            ri.validate_volume(root, self._root_generation)
             if r._identity(os.fstat(self._owner_fd)) != r._identity(
                 os.stat(ri.OWNER, dir_fd=root.fd, follow_symlinks=False)
             ):
                 raise r.RetentionError("RET-2 ownership lock was replaced")
             with ri.Inventory.open(root, create=create) as inventory:
                 yield inventory
-            ri.validate_volume(root, self._qualification)
+            ri.validate_volume(root, self._root_generation)
 
     @staticmethod
     def _mount_token(fd: int) -> str | None:
@@ -584,7 +579,7 @@ class RetentionService:
                     raise r.RetentionError("Invalid RET-2 admission handoff") from None
             if (
                 foreign or anchor.get("confirmed_base_sha256") != fingerprint
-                or anchor.get("storage_qualification") != self._qualification
+                or anchor.get("storage_identity") != self._root_generation
             ):
                 raise r.RetentionError("RET-2 checkpoint superseded or volume changed")
         # No discovery, approval or deletion is admitted until JSON publication
@@ -595,9 +590,8 @@ class RetentionService:
         self._load_ret2(anchor)
 
     def _load_ret2(self, anchor: dict) -> None:
-        if anchor.get("storage_qualification") != self._qualification:
-            raise r.RetentionError("RET-2 qualification changed or disabled")
         with self._ret2_inventory() as inventory:
+            ri.validate_volume(inventory.root, anchor.get("storage_identity"))
             state = inventory.load(anchor)
             state.pop("admission", None)
             job = state["job"]
@@ -1066,10 +1060,20 @@ class RetentionService:
                 "recovery_rows": 0,
                 "preview_kind": "live estimate; apply rescans the frozen cutoff",
             }
-            if self._qualification is not None:
+            if NEW_PREVIEW_PROTOCOL == ri.PROTOCOL:
+                # Optional generation/owner I/O belongs to maintenance, never
+                # the listener startup path. No fallback to unsafe generations.
+                def identify() -> None:
+                    with r.Root(self.path) as root:
+                        self._acquire_ret2_owner(root)
+
+                try:
+                    await self._work(identify, exclusive=True)
+                except (OSError, r.RetentionError) as exc:
+                    raise JobUnavailable("Online retention root generation unavailable") from exc
                 job.update(
                     protocol_version=ri.PROTOCOL,
-                    storage_qualification=self._qualification,
+                    storage_identity=self._root_generation,
                     inventory_generation=str(uuid.uuid4()),
                     preview_kind="sealed candidate generations; apply never rescans",
                 )
@@ -1086,7 +1090,7 @@ class RetentionService:
         self, job: dict, report: r.Report, cursor: r.ScanCursor
     ) -> dict:
         progress = r.PreviewProgress(r.Report(report.root, report.cutoff_ns))
-        self._preview_protocol = ri.PROTOCOL if self._qualification is not None else PREVIEW_VERSION
+        self._preview_protocol = NEW_PREVIEW_PROTOCOL
         if self._preview_protocol == ri.PROTOCOL:
             try:
                 await self._admit_ret2(job, report, cursor, progress)
@@ -1484,7 +1488,7 @@ class RetentionService:
                         job=confirmed, last_active_at=now, last_started_at=now,
                         approval={
                             "id": job["id"], "generation": state["generation"],
-                            "cutoff_ns": job["cutoff_ns"], "qualification": state["qualification"],
+                            "cutoff_ns": job["cutoff_ns"], "storage_identity": state["storage_identity"],
                             "approved_at": now,
                         },
                         apply_report=asdict(r.Report(str(self.path), job["cutoff_ns"])),
@@ -1624,9 +1628,10 @@ class RetentionService:
                             address = r.exact_address(item.uri)
                             with root.blobs(address.session) as fd:
                                 # Same exclusive coordinator lease as validation;
-                                # the qualified profile excludes external writers.
+                                # Cooperative writers are excluded by the lifetime
+                                # root flock and this exclusive coordinator lease.
                                 if self._ret2_matches(root, row) is not True:
-                                    raise r.RetentionError("Candidate changed under qualified writer exclusion")
+                                    raise r.RetentionError("Candidate changed under writer exclusion")
                                 os.unlink(address.filename, dir_fd=fd)
                                 os.fsync(fd)
                             ledger.db.execute("UPDATE expiry SET pending=0 WHERE uri=?", (item.uri,))

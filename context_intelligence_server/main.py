@@ -2155,7 +2155,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             # drainers and drivers finish shutdown, including startup recovery.
             service = await RetentionService.open(
                 settings.blob_path, defer_load=True,
-                qualification=getattr(settings, "retention_resume", None),
             )
             app.state.retention_service = service
             try:

@@ -1,4 +1,4 @@
-"""RET-2 on disposable local disk: real process exits, never production qualification."""
+"""RET-2 on disposable local disk: default jobs and real process restart recovery."""
 
 from __future__ import annotations
 
@@ -14,27 +14,14 @@ import time
 from contextlib import contextmanager
 
 import pytest
-from pydantic import ValidationError
 
 from context_intelligence_server import blob_retention as r
 from context_intelligence_server import preview_inventory as pi
 from context_intelligence_server import retention_inventory as ri
 from context_intelligence_server import retention_service as rs
 from context_intelligence_server.blob_store import AsyncDiskBlobStore
-from context_intelligence_server.config import RetentionResumeConfig, Settings
+from context_intelligence_server.config import Settings
 from tests.test_online_retention import finish, payload, ready, until
-
-
-def qualify(root):
-    root.mkdir(parents=True, exist_ok=True)
-    with r.Root(root) as pinned:
-        st = os.fstat(pinned.fd)
-        birth = ri.birth_ns(pinned.fd)
-    return RetentionResumeConfig(
-        storage_profile="linux-statx-qualified-v1", qualified=True,
-        volume_id="disposable-fixture", root_device=st.st_dev,
-        root_inode=st.st_ino, root_birth_ns=birth,
-    )
 
 
 def durable(root):
@@ -49,22 +36,15 @@ def mutate(root, change):
         db.execute("UPDATE state SET body=? WHERE id=1", (json.dumps(saved),))
 
 
-def test_default_off_and_qualification_explicit():
-    assert Settings().retention_resume is None
-    with pytest.raises(ValidationError):
-        RetentionResumeConfig(qualified=True)
-    with pytest.raises(ValidationError):
-        RetentionResumeConfig(
-            qualified=False, storage_profile="azure-files",
-            volume_id="not-qualified", root_device=1, root_inode=1, root_birth_ns=1,
-        )
+def test_sealed_jobs_need_no_operator_configuration():
+    assert "retention_resume" not in Settings.model_fields
+    assert rs.NEW_PREVIEW_PROTOCOL == ri.PROTOCOL
 
 
 async def test_sealed_scope_replacement_and_observational_replay(tmp_path, monkeypatch):
-    q = qualify(tmp_path)
     original = payload(tmp_path, "original")
     replaced = payload(tmp_path, "replaced")
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         identity = await ready(service)
         sealed = durable(tmp_path)
@@ -96,7 +76,7 @@ async def test_sealed_scope_replacement_and_observational_replay(tmp_path, monke
         assert durable(tmp_path) == before
     finally:
         await service.close()
-    reopened = await rs.RetentionService.open(tmp_path, qualification=q)
+    reopened = await rs.RetentionService.open(tmp_path)
     try:
         assert reopened.status() == result
         assert reopened.task is None
@@ -105,11 +85,10 @@ async def test_sealed_scope_replacement_and_observational_replay(tmp_path, monke
 
 
 async def test_deleted_manifest_row_never_claims_complete(tmp_path):
-    q = qualify(tmp_path)
     blob = payload(tmp_path)
-    crash(tmp_path, q, "after_approval")
+    crash(tmp_path, "after_approval")
     mutate(tmp_path, lambda state, db: db.execute("DELETE FROM candidates"))
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         await finish(service)
         with pytest.raises(rs.JobUnavailable):
@@ -128,9 +107,7 @@ from contextlib import contextmanager
 from context_intelligence_server import blob_retention as r
 from context_intelligence_server import retention_inventory as ri
 from context_intelligence_server import retention_service as rs
-from context_intelligence_server.config import RetentionResumeConfig
-root, raw, cut = sys.argv[1:]
-q = RetentionResumeConfig.model_validate_json(raw)
+root, cut = sys.argv[1:]
 confirmed_cancel = "confirmed_cancellation" in cut
 cut = cut.replace("_confirmed", "")
 flag = None
@@ -198,7 +175,7 @@ rs.RetentionService._inventory_window = window
 os.unlink = unlink
 
 async def main():
-    service = await rs.RetentionService.open(root, qualification=q, resume=not confirmed_cancel)
+    service = await rs.RetentionService.open(root, resume=not confirmed_cancel)
     if service.job is None:
         await service.preview("30d")
     if service.job["state"] == "previewing":
@@ -217,9 +194,9 @@ asyncio.run(main())
 '''
 
 
-def crash(root, q, cut):
+def crash(root, cut):
     completed = subprocess.run(
-        [sys.executable, "-c", RUNNER, str(root), q.model_dump_json(), cut],
+        [sys.executable, "-c", RUNNER, str(root), cut],
         capture_output=True, text=True, timeout=12,
     )
     assert completed.returncode == 83, (completed.stdout, completed.stderr, cut)
@@ -229,12 +206,10 @@ HANDOFF_RUNNER = r'''
 import asyncio, os, sys
 from context_intelligence_server import retention_inventory as ri
 from context_intelligence_server import retention_service as rs
-from context_intelligence_server.config import RetentionResumeConfig
-root, raw, cut = sys.argv[1:]
-q = RetentionResumeConfig.model_validate_json(raw)
+root, cut = sys.argv[1:]
 
 async def main():
-    service = await rs.RetentionService.open(root, qualification=q)
+    service = await rs.RetentionService.open(root)
     assert service.status()["state"] in rs.TERMINAL
     save, publish = ri.Inventory.save, rs.RetentionService._save_preview
     def staged(self, state):
@@ -260,10 +235,10 @@ asyncio.run(main())
 '''
 
 
-async def predecessor(root, q, decision, monkeypatch):
+async def predecessor(root, decision, monkeypatch):
     """A owns real candidates; cancellation retains approved but unrun work."""
     blob = payload(root, "predecessor")
-    service = await rs.RetentionService.open(root, qualification=q)
+    service = await rs.RetentionService.open(root)
     try:
         identity = await ready(service)
         if decision == "cancelled":
@@ -286,9 +261,9 @@ async def predecessor(root, q, decision, monkeypatch):
         await service.close()
 
 
-def handoff_crash(root, q, cut):
+def handoff_crash(root, cut):
     result = subprocess.run(
-        [sys.executable, "-c", HANDOFF_RUNNER, str(root), q.model_dump_json(), cut],
+        [sys.executable, "-c", HANDOFF_RUNNER, str(root), cut],
         capture_output=True, text=True, timeout=12,
     )
     assert result.returncode == 83, (result.stdout, result.stderr, cut)
@@ -299,11 +274,10 @@ def handoff_crash(root, q, cut):
 async def test_successor_real_crash_preserves_terminal_and_recovers(
     tmp_path, monkeypatch, decision, cut,
 ):
-    q = qualify(tmp_path)
-    prior = await predecessor(tmp_path, q, decision, monkeypatch)
+    prior = await predecessor(tmp_path, decision, monkeypatch)
     before = (tmp_path / r.METADATA / rs.PREVIEW_SNAPSHOT).read_bytes()
     new_blob = payload(tmp_path, "successor")
-    handoff_crash(tmp_path, q, cut)
+    handoff_crash(tmp_path, cut)
     staged = durable(tmp_path)
     if cut == "before_commit":
         assert staged == prior  # Reclamation committed, but NOT B's replacement.
@@ -318,7 +292,7 @@ async def test_successor_real_crash_preserves_terminal_and_recovers(
             assert len(json.dumps(staged)) < 16_384
         if cut == "after_commit":
             assert (tmp_path / r.METADATA / rs.PREVIEW_SNAPSHOT).read_bytes() == before
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         if cut == "before_commit":
             assert service.status()["state"] == decision and service.task is None
@@ -343,10 +317,9 @@ async def test_successor_real_crash_preserves_terminal_and_recovers(
 @pytest.mark.parametrize("decision", ["completed", "cancelled"])
 @pytest.mark.parametrize("point", ["before_anchor", "after_anchor"])
 async def test_successor_admission_eio_reopen(tmp_path, monkeypatch, decision, point):
-    q = qualify(tmp_path)
-    prior = await predecessor(tmp_path, q, decision, monkeypatch)
+    prior = await predecessor(tmp_path, decision, monkeypatch)
     blob = payload(tmp_path, "successor")
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     original = service._save_preview
 
     def fail(*args):
@@ -368,7 +341,7 @@ async def test_successor_admission_eio_reopen(tmp_path, monkeypatch, decision, p
         assert blob.exists()
     finally:
         await service.close()
-    reopened = await rs.RetentionService.open(tmp_path, qualification=q)
+    reopened = await rs.RetentionService.open(tmp_path)
     try:
         await finish(reopened)
         assert reopened.status()["id"] == staged["job"]["id"]
@@ -384,10 +357,9 @@ async def test_successor_admission_eio_reopen(tmp_path, monkeypatch, decision, p
     "wrong_successor", "expanded_inventory", "unsupported_anchor",
 ])
 async def test_successor_handoff_invalid_mismatch_fails_closed(tmp_path, monkeypatch, damage):
-    q = qualify(tmp_path)
-    await predecessor(tmp_path, q, "cancelled", monkeypatch)
+    await predecessor(tmp_path, "cancelled", monkeypatch)
     blob = payload(tmp_path, "successor")
-    handoff_crash(tmp_path, q, "after_commit")
+    handoff_crash(tmp_path, "after_commit")
 
     def change(state, db):
         admission = state["admission"]
@@ -408,7 +380,7 @@ async def test_successor_handoff_invalid_mismatch_fails_closed(tmp_path, monkeyp
     mutate(tmp_path, change)
     before = durable(tmp_path)
     anchor = (tmp_path / r.METADATA / rs.PREVIEW_SNAPSHOT).read_bytes()
-    service = await rs.RetentionService.open(tmp_path, qualification=q, defer_load=True)
+    service = await rs.RetentionService.open(tmp_path, defer_load=True)
     try:
         service.start_recovery()
         await service._recovery_task
@@ -425,10 +397,9 @@ async def test_successor_handoff_invalid_mismatch_fails_closed(tmp_path, monkeyp
 async def test_successor_reclaims_candidates_and_session_markers_in_bounded_units(
     tmp_path, monkeypatch,
 ):
-    q = qualify(tmp_path)
     for index in range(1025):
         payload(tmp_path, f"blob-{index}")
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         identity = await ready(service)
         await service.cancel(identity)
@@ -483,12 +454,11 @@ async def test_successor_reclaims_candidates_and_session_markers_in_bounded_unit
     "before_settlement", "after_settlement",
 ])
 async def test_real_process_crash_boundaries(tmp_path, cut):
-    q = qualify(tmp_path)
     blob = payload(tmp_path)
-    crash(tmp_path, q, cut)
+    crash(tmp_path, cut)
     before = durable(tmp_path)
     identity = before["identity"]["id"]
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         if service.job["state"] == "previewing":
             await finish(service)
@@ -512,20 +482,19 @@ async def test_real_process_crash_boundaries(tmp_path, cut):
 
 
 async def test_repeated_process_lifetimes_accumulate_settlement(tmp_path):
-    q = qualify(tmp_path)
     for n in range(8):
         payload(tmp_path, f"blob-{n}")
     # Each process dies immediately after its first durable settlement. None
     # can complete the job; the eighth restart has no approved work remaining.
     identity = None
     for n in range(8):
-        crash(tmp_path, q, "after_settlement")
+        crash(tmp_path, "after_settlement")
         state = durable(tmp_path)
         identity = identity or state["job"]["id"]
         assert state["job"]["id"] == identity
         assert state["apply_report"]["deleted"] == n + 1
         assert state["job"]["resume_count"] == n
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         await finish(service)
         assert service.status()["id"] == identity
@@ -539,10 +508,9 @@ async def test_repeated_process_lifetimes_accumulate_settlement(tmp_path):
 
 @pytest.mark.parametrize("cut", ["before_cancellation", "after_cancellation"])
 async def test_durable_preview_cancellation_boundary(tmp_path, cut):
-    q = qualify(tmp_path)
     blob = payload(tmp_path)
-    crash(tmp_path, q, cut)
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    crash(tmp_path, cut)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         assert service.status()["state"] == (
             "ready" if cut == "before_cancellation" else "cancelled"
@@ -554,17 +522,16 @@ async def test_durable_preview_cancellation_boundary(tmp_path, cut):
 
 
 async def test_durable_confirmed_cancellation_and_no_resurrection(tmp_path):
-    q = qualify(tmp_path)
     blob = payload(tmp_path)
-    crash(tmp_path, q, "after_intent")
-    service = await rs.RetentionService.open(tmp_path, qualification=q, resume=False)
+    crash(tmp_path, "after_intent")
+    service = await rs.RetentionService.open(tmp_path, resume=False)
     try:
         cancelled = await service.cancel(service.status()["id"])
         assert cancelled["state"] == "cancelled" and blob.exists()
         assert durable(tmp_path)["job"]["state"] == "cancelled"
     finally:
         await service.close()
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         assert service.status() == cancelled
         assert service.task is None and blob.exists()
@@ -574,13 +541,12 @@ async def test_durable_confirmed_cancellation_and_no_resurrection(tmp_path):
 
 @pytest.mark.parametrize("boundary", ["before", "after"])
 async def test_real_process_confirmed_cancellation(tmp_path, boundary):
-    q = qualify(tmp_path)
     blob = payload(tmp_path)
-    crash(tmp_path, q, "after_intent")
-    crash(tmp_path, q, f"{boundary}_confirmed_cancellation")
+    crash(tmp_path, "after_intent")
+    crash(tmp_path, f"{boundary}_confirmed_cancellation")
     before = durable(tmp_path)
     assert before["job"]["confirmed"]
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         if boundary == "before":
             assert before["job"]["state"] == "running"
@@ -595,10 +561,9 @@ async def test_real_process_confirmed_cancellation(tmp_path, boundary):
 
 
 async def test_cancellation_waits_for_admitted_unlink_then_fences(tmp_path, monkeypatch):
-    q = qualify(tmp_path)
     for index in range(4):
         payload(tmp_path, f"blob-{index}")
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     entered, release = threading.Event(), threading.Event()
     original = os.unlink
 
@@ -628,7 +593,7 @@ async def test_cancellation_waits_for_admitted_unlink_then_fences(tmp_path, monk
     finally:
         release.set()
         await service.close()
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         assert service.status() == result and service.task is None
     finally:
@@ -639,13 +604,12 @@ async def test_cancellation_waits_for_admitted_unlink_then_fences(tmp_path, monk
     (pi.RECOVERY_NS, True), (pi.RECOVERY_NS + 1, False), (-1, False),
 ])
 async def test_exact_rolling_window(tmp_path, monkeypatch, gap, allowed):
-    q = qualify(tmp_path)
     blob = payload(tmp_path)
-    crash(tmp_path, q, "after_approval")
+    crash(tmp_path, "after_approval")
     previous = durable(tmp_path)
     now = previous["last_active_at"] + gap
     monkeypatch.setattr(rs.time, "time_ns", lambda: now)
-    service = await rs.RetentionService.open(tmp_path, qualification=q, resume=False)
+    service = await rs.RetentionService.open(tmp_path, resume=False)
     try:
         saved = durable(tmp_path)
         assert service.status()["state"] == ("running" if allowed else "interrupted")
@@ -657,15 +621,14 @@ async def test_exact_rolling_window(tmp_path, monkeypatch, gap, allowed):
 
 
 async def test_successive_six_day_recoveries_not_job_age(tmp_path, monkeypatch):
-    q = qualify(tmp_path)
     payload(tmp_path)
-    crash(tmp_path, q, "after_approval")
+    crash(tmp_path, "after_approval")
     state = durable(tmp_path)
     original = state["approval"]
     for count in range(1, 5):
         now = state["last_active_at"] + 144 * 3600 * 10**9
         monkeypatch.setattr(rs.time, "time_ns", lambda: now)
-        service = await rs.RetentionService.open(tmp_path, qualification=q, resume=False)
+        service = await rs.RetentionService.open(tmp_path, resume=False)
         try:
             state = durable(tmp_path)
             assert state["last_active_at"] == now
@@ -676,24 +639,27 @@ async def test_successive_six_day_recoveries_not_job_age(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("days,expected", [(6, "completed"), (12, "interrupted")])
-async def test_disabled_reader_then_reupgrade_does_not_refresh(tmp_path, monkeypatch, days, expected):
-    q = qualify(tmp_path)
+async def test_missing_generation_does_not_refresh_activity(tmp_path, monkeypatch, days, expected):
     blob = payload(tmp_path)
-    crash(tmp_path, q, "after_approval")
+    crash(tmp_path, "after_approval")
     before = durable(tmp_path)
     anchor = before["last_active_at"]
     monkeypatch.setattr(rs.time, "time_ns", lambda: anchor + 6 * 86400 * 10**9)
-    reader = await rs.RetentionService.open(tmp_path, defer_load=True)
-    try:
-        reader.start_recovery()
-        await reader._recovery_task
-        with pytest.raises(rs.JobUnavailable):
-            reader.status()
-        assert durable(tmp_path) == before
-    finally:
-        await reader.close()
+    def unavailable(*args):
+        raise r.RetentionError("No birth-time generation")
+    with monkeypatch.context() as patch:
+        patch.setattr(ri, "birth_ns", unavailable)
+        reader = await rs.RetentionService.open(tmp_path, defer_load=True)
+        try:
+            reader.start_recovery()
+            await reader._recovery_task
+            with pytest.raises(rs.JobUnavailable):
+                reader.status()
+            assert durable(tmp_path) == before
+        finally:
+            await reader.close()
     monkeypatch.setattr(rs.time, "time_ns", lambda: anchor + days * 86400 * 10**9)
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         if service.task is not None:
             await finish(service)
@@ -707,12 +673,11 @@ async def test_disabled_reader_then_reupgrade_does_not_refresh(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("damage", [
-    "disabled", "volume", "qualification", "schema", "protocol", "approval", "superseded",
+    "missing_generation", "volume", "birth", "schema", "protocol", "approval", "superseded",
 ])
-async def test_incompatible_state_preserved_and_maintenance_only(tmp_path, damage):
-    q = qualify(tmp_path)
+async def test_incompatible_state_preserved_and_maintenance_only(tmp_path, monkeypatch, damage):
     blob = payload(tmp_path)
-    crash(tmp_path, q, "after_approval")
+    crash(tmp_path, "after_approval")
     if damage == "schema":
         with sqlite3.connect(tmp_path / r.METADATA / ri.DATABASE) as db:
             db.execute("PRAGMA user_version=99")
@@ -729,13 +694,19 @@ async def test_incompatible_state_preserved_and_maintenance_only(tmp_path, damag
         target = tmp_path / r.METADATA / rs.SNAPSHOT
         target.write_text(json.dumps(old))
         target.chmod(0o600)
-    if damage == "volume":
-        q = q.model_copy(update={"root_inode": q.root_inode + 1})
-    if damage == "qualification":
-        q = q.model_copy(update={"volume_id": "different-qualification"})
+    if damage in {"volume", "birth"}:
+        anchor = tmp_path / r.METADATA / rs.PREVIEW_SNAPSHOT
+        saved = json.loads(anchor.read_text())
+        field = "root_inode" if damage == "volume" else "root_birth_ns"
+        saved["storage_identity"][field] += 1
+        anchor.write_text(json.dumps(saved))
+    if damage == "missing_generation":
+        def unavailable(*args):
+            raise r.RetentionError("No birth-time generation")
+        monkeypatch.setattr(ri, "birth_ns", unavailable)
     before = {p.name: p.read_bytes() for p in (tmp_path / r.METADATA).iterdir()}
     service = await rs.RetentionService.open(
-        tmp_path, qualification=None if damage == "disabled" else q, defer_load=True,
+        tmp_path, defer_load=True,
     )
     try:
         service.start_recovery()
@@ -752,12 +723,13 @@ async def test_incompatible_state_preserved_and_maintenance_only(tmp_path, damag
         await service.close()
 
 
-async def test_legacy_confirmed_job_not_upgraded(tmp_path):
-    q = qualify(tmp_path)
+async def test_legacy_confirmed_job_not_upgraded(tmp_path, monkeypatch):
     blob = payload(tmp_path)
     legacy = await rs.RetentionService.open(tmp_path)
     try:
-        identity = await ready(legacy)
+        with monkeypatch.context() as patch:
+            patch.setattr(rs, "NEW_PREVIEW_PROTOCOL", rs.PREVIEW_VERSION)
+            identity = await ready(legacy)
         # Freeze immediately after durable v1 approval and before any work.
         async def no_work():
             return
@@ -766,7 +738,7 @@ async def test_legacy_confirmed_job_not_upgraded(tmp_path):
         await finish(legacy)
     finally:
         await legacy.close()
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         assert service.status()["state"] == "interrupted"
         assert service.status()["id"] == identity and blob.exists()
@@ -777,9 +749,8 @@ async def test_legacy_confirmed_job_not_upgraded(tmp_path):
 
 
 async def test_enospc_approval_never_authorizes_or_deletes(tmp_path, monkeypatch):
-    q = qualify(tmp_path)
     blob = payload(tmp_path)
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         identity = await ready(service)
         def full(self):
@@ -793,9 +764,8 @@ async def test_enospc_approval_never_authorizes_or_deletes(tmp_path, monkeypatch
 
 
 async def test_enospc_settlement_rolls_back_credit_and_preserves_intent(tmp_path, monkeypatch):
-    q = qualify(tmp_path)
     blob = payload(tmp_path)
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     original = ri.Inventory.settle
 
     def fail_after_update(self, state, row, outcome):
@@ -816,7 +786,7 @@ async def test_enospc_settlement_rolls_back_credit_and_preserves_intent(tmp_path
             assert db.execute("SELECT status FROM candidates").fetchone()[0] == "intent"
     finally:
         await service.close()
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         await finish(service)
         result = service.status()
@@ -827,10 +797,9 @@ async def test_enospc_settlement_rolls_back_credit_and_preserves_intent(tmp_path
 
 
 async def test_deletion_yields_to_real_foreground_io(tmp_path):
-    q = qualify(tmp_path)
     for n in range(96):
         payload(tmp_path, f"blob-{n}")
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         identity = await ready(service)
         await service.start(identity, "prune")
@@ -850,12 +819,11 @@ async def test_deletion_yields_to_real_foreground_io(tmp_path):
 
 
 async def test_replacement_of_pending_intent_is_preserved(tmp_path):
-    q = qualify(tmp_path)
     old = payload(tmp_path)
-    crash(tmp_path, q, "after_intent")
+    crash(tmp_path, "after_intent")
     old.unlink()
     replacement = payload(tmp_path)
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         await finish(service)
         result = service.status()
@@ -867,9 +835,8 @@ async def test_replacement_of_pending_intent_is_preserved(tmp_path):
 
 
 async def test_ready_expiry_is_only_initial_approval(tmp_path, monkeypatch):
-    q = qualify(tmp_path)
     blob = payload(tmp_path)
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
         identity = await ready(service)
         expires = service.job["expires_ns"]
@@ -882,12 +849,11 @@ async def test_ready_expiry_is_only_initial_approval(tmp_path, monkeypatch):
         await service.close()
     # A confirmed job recovers after READY expiry without renewed approval.
     root = tmp_path / "confirmed"
-    q = qualify(root)
     blob = payload(root)
-    crash(root, q, "after_approval")
+    crash(root, "after_approval")
     previous = durable(root)
     monkeypatch.setattr(rs.time, "time_ns", lambda: previous["job"]["expires_ns"] + 1)
-    service = await rs.RetentionService.open(root, qualification=q)
+    service = await rs.RetentionService.open(root)
     try:
         await finish(service)
         assert service.status()["state"] == "completed" and not blob.exists()
@@ -897,21 +863,107 @@ async def test_ready_expiry_is_only_initial_approval(tmp_path, monkeypatch):
 
 
 async def test_second_process_cannot_own_v4_maintenance(tmp_path):
-    q = qualify(tmp_path)
-    service = await rs.RetentionService.open(tmp_path, qualification=q)
+    service = await rs.RetentionService.open(tmp_path)
     try:
+        await ready(service)
         # Different process: the in-process canonical-root coordinator is not
         # sufficient ownership evidence during a replica replacement.
         result = await asyncio.to_thread(
             subprocess.run,
-            [sys.executable, "-c", RUNNER, str(tmp_path), q.model_dump_json(), "none"],
+            [sys.executable, "-c", RUNNER, str(tmp_path), "none"],
             capture_output=True, text=True, timeout=12,
         )
         assert result.returncode != 0
-        assert not (tmp_path / r.METADATA / ri.DATABASE).exists()
+        assert durable(tmp_path)["job"]["state"] == "ready"
         assert await AsyncDiskBlobStore(tmp_path).write("live", "key", {"safe": True})
     finally:
         await service.close()
+
+
+@pytest.mark.raw_identity_factory
+async def test_app_default_defers_generation_checks_to_maintenance(tmp_path, monkeypatch):
+    from tests import test_retention_foreground as fg
+
+    root = tmp_path / "blobs"
+    blob = payload(root)
+    calls = []
+
+    def unavailable(*args):
+        calls.append(threading.get_ident())
+        raise r.RetentionError("No birth-time generation")
+
+    monkeypatch.setattr(ri, "birth_ns", unavailable)
+    async with fg.serving(root, tmp_path / "state", monkeypatch) as trial:
+        client, service, registry, _ = trial
+        await service._recovery_task
+        assert not calls and service.job is None
+        with pytest.raises(rs.JobUnavailable, match="generation unavailable"):
+            await service.preview("30d")
+        assert calls and all(thread != threading.get_ident() for thread in calls)
+        assert service.job is None and blob.exists()
+        assert not (root / r.METADATA / ri.DATABASE).exists()
+        await fg.foreground(client, registry, clients=1, rounds=1)
+
+
+@pytest.mark.raw_identity_factory
+@pytest.mark.parametrize("damage", ["missing_generation", "changed_generation", "unsafe_owner"])
+async def test_app_default_unsafe_recovery_does_not_break_startup(
+    tmp_path, monkeypatch, damage,
+):
+    from tests import test_retention_foreground as fg
+
+    root = tmp_path / "blobs"
+    blob = payload(root)
+    crash(root, "after_approval")
+    before = durable(root)
+    if damage == "unsafe_owner":
+        (root / ri.OWNER).unlink()
+        (root / ri.OWNER).symlink_to(blob)
+    else:
+        original = ri.birth_ns
+
+        def changed(fd, name=""):
+            if damage == "missing_generation":
+                raise r.RetentionError("No birth-time generation")
+            return original(fd, name) + 1
+
+        monkeypatch.setattr(ri, "birth_ns", changed)
+    async with fg.serving(root, tmp_path / "state", monkeypatch) as trial:
+        client, service, registry, _ = trial
+        await service._recovery_task
+        with pytest.raises(rs.JobUnavailable):
+            service.status()
+        assert (await client.get(
+            f"/admin/blobs/prune/{before['job']['id']}", headers=fg.ADMIN_HEADERS,
+        )).status_code == 503
+        assert service.task is None and blob.exists()
+        assert durable(root) == before
+        await fg.foreground(client, registry, clients=1, rounds=1)
+
+
+@pytest.mark.raw_identity_factory
+async def test_app_default_resumes_same_approved_job(tmp_path, monkeypatch):
+    from tests import test_retention_foreground as fg
+
+    root = tmp_path / "blobs"
+    blob = payload(root)
+    crash(root, "after_approval")
+    before = durable(root)
+    async with fg.serving(root, tmp_path / "state", monkeypatch) as trial:
+        client, service, _, _ = trial
+        await service._recovery_task
+        await finish(service)
+        result = await client.get(
+            f"/admin/blobs/prune/{before['job']['id']}", headers=fg.ADMIN_HEADERS,
+        )
+        assert result.status_code == 200
+        current = result.json()
+        assert current["id"] == before["job"]["id"]
+        assert current["cutoff_ns"] == before["job"]["cutoff_ns"]
+        assert current["inventory_generation"] == before["generation"]
+        assert current["state"] == "completed" and current["resume_count"] == 1
+        assert durable(root)["approval"] == before["approval"]
+        assert not blob.exists()
 
 
 @pytest.mark.raw_identity_factory
@@ -919,9 +971,8 @@ async def test_blocked_ret2_read_does_not_gate_foreground(tmp_path, monkeypatch)
     from tests import test_retention_foreground as fg
 
     root = tmp_path / "blobs"
-    q = qualify(root)
     payload(root)
-    crash(root, q, "after_approval")
+    crash(root, "after_approval")
     entered, release = threading.Event(), threading.Event()
     original = rs.RetentionService._read_snapshot
 
@@ -934,7 +985,7 @@ async def test_blocked_ret2_read_does_not_gate_foreground(tmp_path, monkeypatch)
 
     with monkeypatch.context() as patch:
         patch.setattr(rs.RetentionService, "_read_snapshot", staticmethod(blocked))
-        async with fg.serving(root, tmp_path / "state", monkeypatch, qualification=q) as trial:
+        async with fg.serving(root, tmp_path / "state", monkeypatch) as trial:
             client, service, registry, _ = trial
             try:
                 await until(entered.is_set)
@@ -961,10 +1012,9 @@ async def test_active_ret2_recovery_foreground_comparison(tmp_path, monkeypatch,
         for recovering in ((False, True) if repeat % 2 == 0 else (True, False)):
             name = "recovery" if recovering else "baseline"
             root = tmp_path / f"{repeat}-{name}" / "blobs"
-            q = qualify(root)
             await asyncio.to_thread(fg.tree, root, 320)
             if recovering:
-                await asyncio.to_thread(crash, root, q, "after_approval")
+                await asyncio.to_thread(crash, root, "after_approval")
             committed = []
             original = rs.RetentionService._ret2_batch
 
@@ -976,7 +1026,7 @@ async def test_active_ret2_recovery_foreground_comparison(tmp_path, monkeypatch,
             with monkeypatch.context() as patch:
                 patch.setattr(rs.RetentionService, "_ret2_batch", batch)
                 async with fg.serving(
-                    root, root.parent / "state", monkeypatch, qualification=q,
+                    root, root.parent / "state", monkeypatch,
                 ) as trial:
                     client, service, registry, startup_ms = trial
                     await service._recovery_task

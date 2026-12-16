@@ -347,23 +347,6 @@ class RecoveryConfig(BaseModel):
         return value
 
 
-class RetentionResumeConfig(BaseModel):
-    """Explicit storage qualification, NOT an automatic filesystem certification.
-
-    The selected profile attests durable SQLite/FULL + directory fsync, stable
-    non-reused (device,inode,birth-time) generations, trusted UTC, and exclusively
-    cooperative in-process blob writers. Azure Files is not implicitly qualified.
-    Pin the observed root; a remount changing it fails maintenance closed.
-    """
-
-    storage_profile: Literal["linux-statx-qualified-v1"]
-    qualified: Literal[True]
-    volume_id: str = Field(min_length=1, max_length=128)
-    root_device: int = Field(ge=0)
-    root_inode: int = Field(ge=1)
-    root_birth_ns: int = Field(ge=1)
-
-
 class Settings(BaseSettings):
     """Application settings for the Context Intelligence Server."""
 
@@ -377,9 +360,6 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
     server_host: str = "0.0.0.0"
     server_port: int = 8000
-    # None preserves v3 previews and legacy interrupted-on-restart deletion.
-    retention_resume: RetentionResumeConfig | None = None
-
     # Gunicorn worker timeouts (run() in main.py). Both were hardcoded until
     # the incident below made that a problem: a durable-spool boot whose
     # crash-recovery work is legitimately O(backlog size) (see
