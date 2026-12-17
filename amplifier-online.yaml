@@ -32,11 +32,10 @@ services:
     auth_exclude: [/status, /version, /docs, /openapi.json]   # the server's own unauthenticated paths (/health is always open)
 
     # Persistent /data: oid->contributor store, durable queues, blobs, logs.
-    # The live share is 2048 GiB (Premium); a share can't shrink, and adoption
-    # refuses a smaller size. Raise this (max 5120) before it fills.
+    # Keep the provisioned quota ahead of usage (Amplifier Online max: 5120 GiB).
     volume:
       mount_path: /data
-      size_gib: 2048
+      size_gib: 3072
       tier: premium
       mount_options: dir_mode=0700,file_mode=0600
 
