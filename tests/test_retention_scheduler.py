@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -19,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from context_intelligence_server import retention_inventory as ri
 from context_intelligence_server import retention_scheduler as s
 from context_intelligence_server.blob_retention import Report, duration_ns
 from context_intelligence_server.retention_client import ClientError, RetentionClient
@@ -883,6 +885,13 @@ def scheduled_command(url, *args):
     ]
 
 
+def durable_inventory(directory):
+    with sqlite3.connect(f"file:{directory / ri.DATABASE}?mode=ro", uri=True) as db:
+        state = json.loads(db.execute("SELECT body FROM state WHERE id=1").fetchone()[0])
+        candidates = db.execute("SELECT status FROM candidates ORDER BY uri").fetchall()
+        return state, candidates
+
+
 def test_real_http_dry_run_next_cycle_apply_non_tty_and_expiry(
     live_retention, tmp_path
 ):
@@ -909,10 +918,17 @@ def test_real_http_dry_run_next_cycle_apply_non_tty_and_expiry(
     from context_intelligence_server.retention_service import PREVIEW_SNAPSHOT
 
     directory = old.parents[2] / METADATA
-    assert {path.name for path in directory.iterdir()} == {PREVIEW_SNAPSHOT}
+    assert {path.name for path in directory.iterdir()} == {PREVIEW_SNAPSHOT, ri.DATABASE}
+    # V4 leaves the admission anchor immutable; cancellation lives in the inventory.
     saved = json.loads((directory / PREVIEW_SNAPSHOT).read_text())
     assert saved["id"] == dry_receipt["job_id"]
-    assert saved["state"] == "cancelled" and saved["confirmed"] is False
+    assert saved["version"] == 4 and saved["confirmed"] is False
+    state, candidates = durable_inventory(directory)
+    assert state["job"]["id"] == dry_receipt["job_id"]
+    assert state["job"]["state"] == "cancelled" and not state["job"]["confirmed"]
+    assert state["job"]["protocol_version"] == 4 and state["approval"] is None
+    assert state["sealed"] and state["candidate_count"] == 1
+    assert candidates == [("pending",)] and not (directory / DATABASE).exists()
     applied = subprocess.run(
         command, check=False, input="", capture_output=True, text=True, timeout=10
     )
@@ -924,9 +940,12 @@ def test_real_http_dry_run_next_cycle_apply_non_tty_and_expiry(
     assert receipt["counts"]["deleted"] == 1 and not old.exists()
     assert receipt["job_id"] != dry_receipt["job_id"]
     assert service.status()["state"] == "completed"
+    state, candidates = durable_inventory(directory)
+    assert state["job"]["id"] == state["approval"]["id"] == receipt["job_id"]
+    assert state["job"]["state"] == "completed" and state["job"]["confirmed"]
+    assert state["job"]["protocol_version"] == 4 and state["sealed"]
+    assert state["apply_report"]["deleted"] == 1 and candidates == [("deleted",)]
     # Assert real durable expiry, not just an absent physical file.
-    import sqlite3
-
     ledger = directory / DATABASE
     assert ledger.is_file()
     with sqlite3.connect(f"file:{ledger}?mode=ro", uri=True) as db:
@@ -963,19 +982,24 @@ def test_real_http_status_codes_and_manual_busy_untouched(live_retention):
 def test_real_sigterm_running_non_tty_explicit_cancel(
     live_retention, monkeypatch, trigger
 ):
-    url, _old, service = live_retention
-    # Hold a REAL admitted storage batch. Cancel must wait, not invent cancelled.
-    from context_intelligence_server import blob_retention as r
+    url, old, service = live_retention
+    from context_intelligence_server.blob_retention import METADATA
 
+    # Hold the real v4 unlink after intent/tombstone, under writer exclusion.
+    # Legacy apply_batch is not on this path; cancellation must wait for real I/O.
     entered, release = threading.Event(), threading.Event()
-    original = r.apply_batch
+    original = os.unlink
+    parent = old.parent.stat()
 
-    def held_batch(*args, **kwargs):
-        entered.set()
-        assert release.wait(8)
-        return original(*args, **kwargs)
+    def held_unlink(name, *args, **kwargs):
+        if name == old.name and kwargs.get("dir_fd") is not None:
+            admitted = os.fstat(kwargs["dir_fd"])
+            assert (admitted.st_dev, admitted.st_ino) == (parent.st_dev, parent.st_ino)
+            entered.set()
+            assert release.wait(8)
+        return original(name, *args, **kwargs)
 
-    monkeypatch.setattr(r, "apply_batch", held_batch)
+    monkeypatch.setattr(os, "unlink", held_unlink)
     process = subprocess.Popen(
         scheduled_command(
             url,
@@ -991,18 +1015,21 @@ def test_real_sigterm_running_non_tty_explicit_cancel(
         env={**os.environ, "ADMIN_API_KEY": FIXTURE_KEY},
     )
     try:
-        assert entered.wait(5), "scheduled process did not enter real apply batch"
+        assert entered.wait(5), "scheduled process did not enter real v4 unlink"
+        running = service.status()
+        assert running["protocol_version"] == 4 and running["confirmed"]
+        assert running["state"] == "running" and old.exists()
         if trigger == "cleanup":
-            deadline = time.monotonic() + 4
-            while service.status()["state"] != "cancelling":
-                assert process.poll() is None and time.monotonic() < deadline
-                time.sleep(0.005)
+            assert service.cancel_requested.wait(4), "deadline did not request cancel"
         process.send_signal(signal.SIGTERM)
-        deadline = time.monotonic() + 3
-        while service.status()["state"] != "cancelling":
-            assert process.poll() is None and time.monotonic() < deadline
-            time.sleep(0.005)
-        assert process.poll() is None, "cancelling is not terminal"
+        assert service.cancel_requested.wait(3), "SIGTERM did not request cancel"
+        # V4 does not acknowledge cancellation before its serialized commit.
+        assert process.poll() is None, "pending cancellation is not terminal"
+        assert service.status()["state"] == "running" and old.exists()
+        directory = old.parents[2] / METADATA
+        state, candidates = durable_inventory(directory)
+        assert state["job"]["id"] == state["approval"]["id"] == running["id"]
+        assert state["job"]["state"] == "running" and candidates == [("intent",)]
         release.set()
         stdout, stderr = process.communicate(timeout=8)
         receipt = json.loads(stdout)
@@ -1013,6 +1040,12 @@ def test_real_sigterm_running_non_tty_explicit_cancel(
         assert receipt["cleanup_state"] == "cancelled"
         assert receipt["confirmed"] and service.status()["state"] == "cancelled"
         assert receipt["counts"]["deleted"] == 1  # admitted batch may finish
+        assert receipt["job_id"] == running["id"] and not old.exists()
+        state, candidates = durable_inventory(directory)
+        assert state["job"]["id"] == receipt["job_id"]
+        assert state["job"]["state"] == "cancelled" and state["job"]["confirmed"]
+        assert state["job"]["cancelled_at"] > 0 and candidates == [("deleted",)]
+        assert state["apply_report"]["deleted"] == 1
         print("scratch SIGTERM receipt:", stdout.strip())
     finally:
         release.set()

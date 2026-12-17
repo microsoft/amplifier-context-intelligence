@@ -23,6 +23,7 @@ PRUNE = "/admin/blobs/prune"
 WORKER = """
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -70,6 +71,21 @@ main.build_bounded_neo4j_driver = lambda *args, **kwargs: Driver()
 # Per-session drainers use the registry's own lazily constructed driver.
 registry_module.build_bounded_neo4j_driver = lambda *args, **kwargs: Driver()
 
+if operation == "legacy-confirmed":
+    from context_intelligence_server.retention_service import RetentionService
+    original_save = RetentionService._save
+
+    def save_then_exit(self):
+        # Let the actual shipped implementation persist and fsync consent,
+        # then simulate process loss before its first deletion. No synthetic
+        # confirmed checkpoint or graceful-shutdown cancellation is involved.
+        original_save(self)
+        assert self.job["state"] == "running" and self.job["confirmed"]
+        print(f"rollback_fixture_job_id={self.job['id']}", flush=True)
+        os._exit(83)
+
+    RetentionService._save = save_then_exit
+
 async def run():
     app = main.create_asgi_app()
     async with main.app.router.lifespan_context(main.app):
@@ -78,6 +94,8 @@ async def run():
         ) as client:
             status = await client.get("/status")
             assert status.status_code == 200, status.text
+            health = await client.get("/health")
+            assert health.status_code == 200 and health.json()["status"] == "ok", health.text
             if operation == "baseline":
                 return
 
@@ -90,7 +108,42 @@ async def run():
                     status = await client.get("/status")
                     assert status.status_code == 200, status.text
             headers = {"Authorization": f"Bearer {admin}"}
-            if operation == "unavailable":
+            if operation.startswith("upgrade"):
+                service = main.app.state.retention_service
+                recovery = service._recovery_task
+                assert recovery is not None
+                await asyncio.wait_for(recovery, timeout=5)
+                for endpoint in (prune, f"{prune}/{preview_id}"):
+                    response = await client.get(endpoint, headers=headers)
+                    if operation == "upgrade-malformed":
+                        assert response.status_code == 503, response.text
+                    else:
+                        assert response.status_code == 200, response.text
+                        job = response.json()
+                        assert job["id"] == preview_id and job["confirmed"], job
+                        assert job["state"] == "interrupted", job
+                        assert job["report"]["deleted"] == 0, job
+                # Old consent is never migrated or made startable by the new
+                # default. Corruption must also fence admission of a fresh job.
+                response = await client.post(
+                    f"{prune}/{preview_id}/start",
+                    json={"confirmation": "prune"}, headers=headers,
+                )
+                assert response.status_code == (
+                    503 if operation == "upgrade-malformed" else 409
+                ), response.text
+                if operation == "upgrade-malformed":
+                    response = await client.post(
+                        prune, json={"older_than": "60d"}, headers=headers
+                    )
+                    assert response.status_code == 503, response.text
+                assert service.task is None
+                # Health remains live AFTER the background recovery outcome,
+                # not merely before it has had a chance to read old state.
+                for endpoint in ("/health", "/status"):
+                    response = await client.get(endpoint)
+                    assert response.status_code == 200, response.text
+            elif operation == "unavailable":
                 recovery = main.app.state.retention_service._recovery_task
                 assert recovery is not None
                 await asyncio.wait_for(recovery, timeout=5)
@@ -110,7 +163,7 @@ async def run():
                 assert event.json()["status"] == "queued"
                 session_id = event.json()["session_id"]
                 assert await main.registry.queue_manager.pending_count(session_id) == 1
-            elif operation == "preview":
+            elif operation in ("preview", "legacy-confirmed"):
                 async with asyncio.timeout(10):
                     # Recovery may briefly gate maintenance, but not /status.
                     while True:
@@ -132,6 +185,14 @@ async def run():
                         await asyncio.sleep(0.02)
                 assert preview["report"]["files"] == 1, preview
                 assert preview["report"]["deleted"] == 0 and not preview["confirmed"]
+                if operation == "legacy-confirmed":
+                    response = await client.post(
+                        f"{prune}/{job_id}/start",
+                        json={"confirmation": "prune"}, headers=headers,
+                    )
+                    assert response.status_code == 202, response.text
+                    await asyncio.sleep(5)
+                    raise AssertionError("Release did not persist confirmed checkpoint")
                 return job_id
             elif operation == "rollback":
                 response = await client.get(f"{prune}/{preview_id}", headers=headers)
@@ -143,10 +204,8 @@ if job_id is not None:
 """
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Online retention uses Linux cursors")
-@pytest.mark.timeout(90)
-@pytest.mark.parametrize("state", ["ready-preview", "unsafe-existing", "access-denied"])
-def test_release_reaches_status_after_unconfirmed_preview(tmp_path, state):
+@pytest.fixture
+def release_server(tmp_path):
     # A separate process ensures the release cannot import candidate modules.
     archived = subprocess.check_output(
         ["git", "archive", PREVIOUS_RELEASE, "context_intelligence_server"],
@@ -181,7 +240,9 @@ def test_release_reaches_status_after_unconfirmed_preview(tmp_path, state):
         "recovery": {"enabled": False},
     }))
 
-    def run(source, operation, preview_id="", *, startup_failure=False):
+    def run(
+        source, operation, preview_id="", *, startup_failure=False, expected_returncode=0
+    ):
         child = subprocess.run(
             [sys.executable, "-I", "-c", WORKER, str(source), ADMIN, PRUNE, operation, preview_id],
             cwd=tmp_path,
@@ -198,9 +259,29 @@ def test_release_reaches_status_after_unconfirmed_preview(tmp_path, state):
             assert child.returncode != 0
             assert startup_failure in child.stderr
         else:
-            assert child.returncode == 0, child.stdout + child.stderr
+            assert child.returncode == expected_returncode, child.stdout + child.stderr
         return child.stdout
 
+    # Both versions receive this SAME pre-upgrade configuration. In particular
+    # no retention_resume configuration or inherited environment opt-in exists.
+    assert "retention_resume" not in json.loads(config.read_text())
+    return release, root, old_blob, payload, run
+
+
+def fixture_job_id(output):
+    [job_id] = [
+        line.removeprefix("rollback_fixture_job_id=")
+        for line in output.splitlines()
+        if line.startswith("rollback_fixture_job_id=")
+    ]
+    return job_id
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Online retention uses Linux cursors")
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("state", ["ready-preview", "unsafe-existing", "access-denied"])
+def test_release_reaches_status_after_unconfirmed_preview(release_server, state):
+    release, root, old_blob, payload, run = release_server
     metadata = root / ".ci-blob-retention"
     if state != "ready-preview":
         metadata.mkdir()
@@ -223,11 +304,7 @@ def test_release_reaches_status_after_unconfirmed_preview(tmp_path, state):
         return
 
     run(release, "baseline")
-    [job_id] = [
-        line.removeprefix("rollback_fixture_job_id=")
-        for line in run(REPO, "preview").splitlines()
-        if line.startswith("rollback_fixture_job_id=")
-    ]
+    job_id = fixture_job_id(run(REPO, "preview"))
     # No checkpoint is edited or moved between stopping the candidate and
     # starting the previous server. The previous server must ignore the file.
     before = {p.name: p.read_bytes() for p in metadata.iterdir() if p.is_file()}
@@ -236,3 +313,45 @@ def test_release_reaches_status_after_unconfirmed_preview(tmp_path, state):
     assert json.loads(before["current-preview.json"])["id"] == job_id
     assert {p.name: p.read_bytes() for p in metadata.iterdir() if p.is_file()} == before
     assert old_blob.read_bytes() == payload
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Online retention uses Linux cursors")
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("state", ["confirmed", "malformed-json", "malformed-report"])
+def test_default_upgrade_over_release_persisted_state(release_server, state):
+    release, root, old_blob, payload, run = release_server
+    job_id = fixture_job_id(run(release, "legacy-confirmed", expected_returncode=83))
+    checkpoint = root / ".ci-blob-retention" / "current-job.json"
+    original = checkpoint.read_bytes()
+    saved = json.loads(original)
+    assert saved["version"] == 1 and saved["id"] == job_id
+    assert saved["state"] == "running" and saved["confirmed"]
+    assert saved["report"]["files"] == 1 and saved["report"]["deleted"] == 0
+    assert old_blob.read_bytes() == payload
+
+    if state == "malformed-json":
+        checkpoint.write_bytes(original[:len(original) // 2])
+    elif state == "malformed-report":
+        saved["report"] = []
+        checkpoint.write_text(json.dumps(saved))
+    before = checkpoint.read_bytes()
+    blobs_before = {p.relative_to(root): p.read_bytes() for p in root.glob("*/blobs/*")}
+    operation = "upgrade" if state == "confirmed" else "upgrade-malformed"
+    # A second new process proves interrupted stays interrupted and a malformed
+    # checkpoint is not silently erased by the first startup/shutdown.
+    for restart in range(2):
+        run(REPO, operation, job_id)
+        assert {
+            p.relative_to(root): p.read_bytes() for p in root.glob("*/blobs/*")
+        } == blobs_before
+        after = checkpoint.read_bytes()
+        if state == "confirmed":
+            interrupted = json.loads(after)
+            assert interrupted["state"] == "interrupted"
+            assert interrupted["id"] == job_id and interrupted["confirmed"]
+            assert interrupted["report"] == saved["report"]
+            if restart == 1:
+                assert after == before
+        else:
+            assert after == before
+        before = after

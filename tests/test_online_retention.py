@@ -49,6 +49,14 @@ from context_intelligence_server.retention_service import (
 from context_intelligence_server.routers.admin import require_admin, router
 
 
+@pytest.fixture(autouse=True)
+def legacy_preview_protocol(monkeypatch):
+    """Retain v2/v3 and legacy confirmation coverage after the v4 default."""
+    monkeypatch.setattr(
+        retention_service, "NEW_PREVIEW_PROTOCOL", retention_service.PREVIEW_VERSION
+    )
+
+
 def payload(root: Path, key: str = "old", session: str = "session") -> Path:
     file = root / session / "blobs" / f"{key}.json"
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -581,14 +589,9 @@ async def test_refused_first_preview_does_not_poison_ingestion(
             if record.name == retention_service.__name__
             and record.getMessage().startswith("retention_checkpoint_io_failed ")
         ]
-        if fault == "mkdir-denied":
-            assert len(checkpoint_records) == 1
-            assert checkpoint_records[0].getMessage() == (
-                "retention_checkpoint_io_failed kind=preview step=ensure_metadata "
-                "attempt=1 error=PermissionError errno=13"
-            )
-        else:
-            assert not checkpoint_records
+        # Inventory initialization precedes the JSON checkpoint writer. The
+        # allowlisted admission diagnostic remains the refusal receipt.
+        assert not checkpoint_records
         record = refusal_records[0]
         assert record.levelno == logging.WARNING
         assert record.exc_info is None and record.exc_text is None
@@ -656,7 +659,10 @@ async def test_rejected_checkpoint_temp_preserves_ledger(tmp_path, monkeypatch, 
                     await process_event_data(data, store, "session", "during")
                 assert data["result"] == {"fixture": True}
         assert service.status()["state"] == "completed"  # no replacement UUID
-        assert {k: v for k, v in _metadata_state(tmp_path).items() if k != path.name} == before
+        assert {
+            k: v for k, v in _metadata_state(tmp_path).items()
+            if k not in {path.name, "preview-inventory.sqlite3"}
+        } == {k: v for k, v in before.items() if k != "preview-inventory.sqlite3"}
         assert await store.write("session", "old", {}) == "ci-blob://session/old"
         with pytest.raises(r.BlobExpiredError):
             await store.read("ci-blob://session/old")
@@ -695,7 +701,7 @@ def _assert_preview_only_checkpoint(root: Path, before: dict) -> dict:
     directory = root / r.METADATA
     # No expiry DB, rollback journal, payload copies or leftover temporary file.
     assert {str(p.relative_to(directory)) for p in directory.rglob("*")} == {
-        PREVIEW_SNAPSHOT
+        PREVIEW_SNAPSHOT, "preview-inventory.sqlite3"
     }
     checkpoint = directory / PREVIEW_SNAPSHOT
     assert checkpoint.stat().st_mode & 0o077 == 0
@@ -738,6 +744,7 @@ def _crash_preview_after_window(root: Path, *, completed_session: bool = False) 
     code = """
 import asyncio, json, os, sys
 from context_intelligence_server import blob_retention as r, retention_service as rs
+rs.NEW_PREVIEW_PROTOCOL = rs.PREVIEW_VERSION
 
 rs.PREVIEW_CHECKPOINT_SECONDS = 0
 scan = r.scan_window
@@ -790,7 +797,8 @@ async def test_real_process_preview_crash_resumes_checkpoint(
     saved = _assert_preview_only_checkpoint(root, before)
     assert saved["state"] == "previewing" and saved["windows"] > 0
     assert 0 < saved["report"]["files"] < 75 and not saved["cursor"]["done"]
-    assert saved["cursor"]["session_cookie"] > 0 and saved["mount"] is not None
+    assert saved["cursor"]["session_cookie"] == saved["cursor"]["root_cookie"] == 0
+    assert saved["mount"] is not None
     assert _preview_identity(saved) == _preview_identity(admitted)
 
     if changed_mount:
@@ -817,13 +825,12 @@ async def test_real_process_preview_crash_resumes_checkpoint(
         restored = service.status(saved["id"])
         assert _preview_identity(restored) == _preview_identity(saved)
         assert service.task is None and restored["state"] == "previewing"
+        expected_report = saved["report"]
+        expected_cursor = json.loads(json.dumps(asdict(service._cursor)))
+        assert expected_cursor["root_cookie"] == expected_cursor["session_cookie"] == 0
+        assert restored["windows"] == saved["windows"]
         if changed_mount:
-            assert restored["recovered_sessions"] == 1 and restored["windows"] == 0
-            expected_report = saved["progress"]["report"]
-            assert expected_report["files"] == 25 and expected_report["retained"] == 3
-            assert saved["report"]["files"] > expected_report["files"]
-            expected_cursor = asdict(r.ScanCursor())
-            completed = expected_report["samples"][0].split("/")[2]
+            completed = saved["progress"]["report"]["samples"][0].split("/")[2]
             blobs = r.Root.blobs
 
             def unvisited(self, session):
@@ -831,9 +838,6 @@ async def test_real_process_preview_crash_resumes_checkpoint(
                 return blobs(self, session)
 
             monkeypatch.setattr(r.Root, "blobs", unvisited)
-        else:
-            assert restored["windows"] == saved["windows"]
-            expected_report, expected_cursor = saved["report"], saved["cursor"]
         assert restored["report"] == expected_report
         service.resume_preview()
         await finish(service)
@@ -1214,6 +1218,95 @@ async def test_preview_cancel_io_error_is_not_an_acknowledgement(preview_tree, m
         _assert_preview_only_checkpoint(root, before)
     finally:
         await reopened.close()
+
+
+@pytest.mark.parametrize(
+    "fault, failures, attempts",
+    [
+        (errno.EAGAIN, 1, 2),
+        (errno.EAGAIN, 3, 4),
+        (errno.EAGAIN, 9, 9),
+        (errno.EIO, 1, 1),
+    ],
+)
+async def test_preview_root_stat_after_progress(
+    preview_tree, monkeypatch, caplog, fault, failures, attempts
+):
+    root, before = preview_tree
+    service = await RetentionService.open(root)
+    real_stat = os.stat
+    root_entry_stat = r._root_entry_stat
+    inside = False
+    reads = []
+
+    def scoped_stat(*args, **kwargs):
+        nonlocal inside
+        inside = True
+        try:
+            return root_entry_stat(*args, **kwargs)
+        finally:
+            inside = False
+
+    def inject(name, *args, **kwargs):
+        if (
+            inside
+            and name in ("s0", "s1", "s2")
+            and kwargs.get("dir_fd") is not None
+            and service._progress.completed
+            and service._progress.key(name) not in service._progress.completed
+            and (not reads or reads[0][0] == name)
+        ):
+            reads.append((name, service._cursor.root_cookie))
+            if len(reads) <= failures:
+                raise OSError(fault, "private detail")
+        return real_stat(name, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "stat", inject)
+            patch.setattr(r, "_root_entry_stat", scoped_stat)
+            admitted = await service.preview("30d")
+            await finish(service)
+        status = service.status(admitted["id"])
+        saved = _assert_preview_only_checkpoint(root, before)
+        assert len(reads) == attempts and len(set(reads)) == 1
+        assert _preview_identity(saved) == _preview_identity(admitted)
+        if attempts > failures:
+            assert saved["state"] == status["state"] == "ready"
+            assert status["report"]["files"] == 75
+            assert status["report"]["retained"] == 9
+        else:
+            assert saved["state"] == status["state"] == "failed"
+            assert service._cursor.root_cookie == reads[0][1]
+            assert f"stage=scan errno={fault}" in caplog.text
+            assert "private detail" not in caplog.text + status["error"]
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize(
+    "stage, method",
+    [("validation", "_validate_preview"), ("periodic_checkpoint", "_checkpoint_preview")],
+)
+async def test_primary_preview_failure_stage(
+    preview_tree, monkeypatch, caplog, stage, method
+):
+    root, before = preview_tree
+    service = await RetentionService.open(root)
+
+    def fail():
+        raise BlockingIOError(errno.EAGAIN, "private detail")
+
+    try:
+        monkeypatch.setattr(retention_service, "PREVIEW_CHECKPOINT_SECONDS", 0)
+        monkeypatch.setattr(service, method, fail)
+        await service.preview("30d")
+        await finish(service)
+        assert _assert_preview_only_checkpoint(root, before)["state"] == "failed"
+        assert f"stage={stage} errno={errno.EAGAIN}" in caplog.text
+        assert "private detail" not in caplog.text
+    finally:
+        await service.close()
 
 
 async def test_preview_ready_checkpoint_retries_transient_eagain(
@@ -1752,7 +1845,13 @@ async def test_admin_checkpoint_recover_retries_only_read_and_keeps_job(
                     assert recovered == saved
                     assert recovered["expires_ns"] == saved["expires_ns"]
                     assert service.task is None
-                    assert _metadata_state(root) == metadata_before
+                    assert {
+                        k: v for k, v in _metadata_state(root).items()
+                        if k != "preview-inventory.sqlite3"
+                    } == {
+                        k: v for k, v in metadata_before.items()
+                        if k != "preview-inventory.sqlite3"
+                    }
                 _assert_preview_only_checkpoint(root, before)
             assert (await client.get(base)).json() == recovered
             assert (await client.post(f"{base}/recover")).status_code == 409
@@ -2682,6 +2781,8 @@ def test_real_process_crash_leaves_durable_interrupted_job(tmp_path, boundary):
 import asyncio, os
 from context_intelligence_server import blob_retention as r
 from context_intelligence_server.retention_service import RetentionService
+from context_intelligence_server import retention_service as rs
+rs.NEW_PREVIEW_PROTOCOL = rs.PREVIEW_VERSION
 async def main():
     service = await RetentionService.open({str(tmp_path)!r})
     job = await service.preview("30d")
@@ -2770,9 +2871,10 @@ with r.RootLock({str(tmp_path)!r}, exclusive=True) as lock, r.Ledger(lock.root, 
 
     def unchanged_ledger():
         state = _metadata_state(tmp_path)
-        assert set(state) == set(before) | {PREVIEW_SNAPSHOT}
+        assert set(state) == set(before) | {PREVIEW_SNAPSHOT, "preview-inventory.sqlite3"}
         assert {
-            name: value for name, value in state.items() if name != PREVIEW_SNAPSHOT
+            name: value for name, value in state.items()
+            if name not in (PREVIEW_SNAPSHOT, "preview-inventory.sqlite3")
         } == before
 
     service = await RetentionService.open(tmp_path)

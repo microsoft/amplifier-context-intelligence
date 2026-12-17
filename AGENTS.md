@@ -265,18 +265,93 @@ cancellation. Keep online EX batches bounded (32 candidates, ceiling 64), yield
 the lifetime shared flock or allow separate-process writers to bypass it. Online
 scan cookies require 64-bit Linux; offline mode stays portable. No descriptor or
 lease crosses a scan yield, and recovery pages filter at most 512 PRIMARY KEY
-rows in memory, not SQL-filtered full scans. Resume only the unconfirmed preview,
+rows in memory, not SQL-filtered full scans. New online jobs use protocol 4
+automatically, without a retention configuration block. Existing protocol-2/3
+jobs retain their original semantics: resume only the unconfirmed preview,
 under its original scan deadline and ready expiry. Persist unconfirmed state in
 `current-preview.json`; keep `current-job.json` readable by the previous release.
-Do not reuse directory offsets after a remount or renew a deadline on restart.
+Legacy protocol-3 previews use the separate private `preview-inventory.sqlite3`
+(`preview_inventory.py`); it is not the expiry ledger or an apply manifest.
+Commit discovered names, counters, EOF and activity together; publish progress
+only after commit. Checkpoint EOF before reclaiming per-file rows in batches of
+at most 512; do not resume discovery until cleanup durably finishes the session.
+Completed sessions retain only their session marker. Discard directory offsets
+on **every** process replacement, including the same mount. Recovery revalidates
+supported formats, frozen scope,
+nonregressing counters and rolling 168-hour activity; only committed progress or
+successful recovery refreshes activity. Never renew the scan deadline or READY expiry.
+Keep protocol-2 previews on their existing path without opening the inventory.
+Bound inventory space separately from JSON checkpoints and preserve journal/JSON
+headroom; exhaustion fails maintenance, never drops deduplication state. Session
+compaction does not guarantee that one oversized unfinished session fits. Retry
+transient inventory units only after rollback, never an uncertain commit. Repeated
+prefix-only enumeration cannot guarantee progress: require discovery of unseen
+names and a committed EOF traversal before READY.
 Confirmation must durably supersede the preview before acknowledgement or
-deletion. Unfinished confirmed jobs are interrupted on restart, NEVER auto-resumed.
-Public `completed` only after the final `_save` fully succeeds (stay
+deletion. All unfinished **legacy** confirmed jobs become interrupted on restart;
+the new default never migrates their approval.
+On that legacy path, public `completed` only after the final `_save` fully succeeds (stay
 `running`/`finalizing` until then); a post-replace
 directory fsync failure reports `failed` yet a reopen may still read the replaced
 terminal snapshot, an uncertain outcome that is not a durability guarantee. Shutdown
 must finish maintenance and drainers/real I/O before releasing external exclusion.
-Tests: `uv run pytest tests/test_online_retention.py tests/test_retention_client.py -q`.
+Tests: `uv run pytest tests/test_preview_inventory.py tests/test_online_retention.py tests/test_retention_client.py -q`.
+
+[RET-2](CONTRACTS.md#ret-2--automatically-resume-eligible-unfinished-jobs) is the
+default for new online jobs. Do not add manual qualification, provider labels,
+identity pinning or an enablement setting. At maintenance admission the server
+observes the root's device, inode and real Linux `STATX_BTIME`, persists them as
+`storage_identity`, and revalidates that generation on recovery and mutation.
+Check device IDs on the live mount, not as stable IDs across process restarts.
+Require root inode and birth-time continuity for unfinished work. Valid terminal
+history must not pin the next job to the previous mount. Clean partial sessions
+in bounded batches. Count isolated session access failures, not inventory faults.
+Payload birth time plus the full fingerprint protects sealed candidates.
+There is no ctime-only fallback. Missing birth times, changed identity or
+unavailable maintenance ownership must fail pruning closed, not crash HTTP
+startup or disable unrelated foreground I/O. Runtime identity checks detect
+mismatches; they do not certify provider durability or arbitrary external writers.
+
+Protocol 4 keeps an immutable admission anchor in `current-preview.json` and
+authoritative job/approval/cancellation/settlement state in the separate
+`retention-inventory.sqlite3` (schema 4, `retention_inventory.py`); it never writes
+new-format approval into legacy `current-job.json`. Preserve the root-side
+`.ci-retention-owner.lock`, the existing root lock, all private metadata and
+SQLite journals. Revalidate the observed root identity and exclusive owner on mutation.
+Keep candidates when temporary discovery names compact; seal before READY.
+Approve once within the original 15 minutes, committing job/cutoff/generation/
+storage identity together before acknowledgement or deletion. A repeated exact
+start on the confirmed UUID is observational only, never a new worker or renewal.
+Apply only sealed candidates, never a live rescan or imported legacy pending rows.
+Validate fingerprint and birth time through unlink under the same exclusive
+coordinator lease. Online writers must use the same in-process coordinator;
+advisory root locks alone do not exclude arbitrary external writers.
+
+Persist intent, then expiry tombstone, then unlink and directory fsync, then
+settlement/accounting. These are **not** one atomic filesystem/SQLite operation.
+Missing post-intent files settle unresolved with zero deletion credit; unresolved
+work ends `interrupted`, never `completed`. Changed replacements remain; settled
+rows are not counted again. Recovery commits activity before work, increments
+confirmed `resume_count`, and keeps the rolling inclusive 168-hour gate without
+renewing cutoff/approval. READY expiry gates only initial approval, not a confirmed
+job. Cancel serializes after admitted I/O and commits before acknowledgement;
+terminal decisions never revive. Unavailable generation checks, changed root
+identity, incompatible state or a changed legacy-confirmed anchor fence
+maintenance, not foreground I/O. Never clear metadata or edit identity to force
+recovery.
+
+Use one maintenance thread, indexed pages of at most 32 intent/pending candidates,
+a soft 10 ms batch admission budget and 50 ms yields; fsync is not preemptible.
+The 2 GiB inventory/journal-headroom limits also apply to v4, whose candidate rows
+survive session compaction and are reclaimed in batches of at most 512 before
+the next preview. Before publishing a successor's JSON anchor, commit an admission
+handoff with the inventory and prior terminal decision. Recovery may finish that
+exact handoff, never infer a successor from mismatched IDs. Retain real
+process-exit boundary, repeated-lifetime,
+cancellation, compatibility, ENOSPC and foreground comparisons in
+`tests/test_retention_resume.py`; local graph-double tests and Lean models are not
+deployment evidence. Runtime checks, limits and rollback:
+`docs/service-setup.md` → "Protocol 4 — automatic continuation".
 
 Nightly scheduling is an explicit online-only client opt-in:
 `blobs prune-scheduled --online --older-than 30d --server-url URL --admin-key-file PATH`.
@@ -300,19 +375,25 @@ Tests: `uv run pytest tests/test_retention_scheduler.py tests/test_retention_cli
 - Treat [RST-1](CONTRACTS.md#rst-1--optional-maintenance-does-not-gate-startup)
   as a release gate: keep retention checkpoint I/O and scanning off the HTTP
   startup path, fail closed on the prune API while it recovers, and do not
-  add a shutdown-only preview write. Retain the blocked-reader regression.
+  add a shutdown-only preview write. Retain blocked read/decode and alternating
+  no-recovery/active-recovery load comparisons in `tests/test_retention_foreground.py`;
+  health alone is insufficient. These local ASGI tests are not storage qualification.
 - Never publish an unchecked private expiry directory: ordinary blob writes
   consult it even if no preview UUID was saved. Leave existing state untouched;
   an untrustworthy expiry lookup is a retryable storage fault, not a field to
   acknowledge as `$blob_error`. Bound backoff arithmetic before exponentiation.
   Retry checkpoint reads only on explicit admin request before decode/rewrite;
-  never resume confirmed deletion. Retain the disposable rollback and
+  a read retry cannot authorize deletion. Retain the disposable rollback and
   admission-to-drain regressions in `tests/integration/`.
 - Check refused preview diagnostics at the first `POST /admin/blobs/prune`,
   not just at startup. Log the checkpoint step and numeric errno, never request
   data, exception text, or dynamic paths. Retry only `EAGAIN`/`EWOULDBLOCK` for
   a bounded number of attempts, rewriting the same atomic checkpoint; all other
   failures stay fail-closed and must not publish `ready` or start deletion.
+- In preview scans, retry transient root-entry `stat` before advancing the
+  directory cookie. Inventory-backed units may replay only after rollback of
+  names and accounting together; never retry close, an uncertain commit or deletion.
+  Log the primary failure stage and errno even if the terminal checkpoint succeeds.
 - Parse blob URI paths as components without URL-decoding literal `%`, `?`, or `#`; retain structural, unsafe-component, metadata, and symlink guards.
 - A receipt `working_dir` scrub alone is not grounds for unsafe quarantine; refresh its digest and rebuild against the current DB. Legacy/v1 origin matching uses canonical source handle, ordinal, and line SHA without rewriting the old spool.
 - Both receipt DB rebuild paths preserve the existing ordinary file mode before payload copy; do not impose a fresh-DB mode policy or UID-folder rule.

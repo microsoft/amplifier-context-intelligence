@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -21,6 +23,8 @@ from pathlib import Path
 from typing import TypeVar
 
 from context_intelligence_server import blob_retention as r
+from context_intelligence_server import preview_inventory as pi
+from context_intelligence_server import retention_inventory as ri
 from context_intelligence_server.blob_coordination import (
     coordinator_for,
     wait_filesystem,
@@ -32,7 +36,11 @@ SNAPSHOT = "current-job.json"
 SNAPSHOT_LIMIT = 65_536
 PREVIEW_SNAPSHOT = "current-preview.json"
 PREVIEW_SNAPSHOT_LIMIT = 1_048_576
-PREVIEW_VERSION = 2
+PREVIEW_VERSION = 3
+LEGACY_PREVIEW_VERSION = 2
+PREVIEW_VERSIONS = (LEGACY_PREVIEW_VERSION, PREVIEW_VERSION)
+INVENTORY_VERSIONS = (PREVIEW_VERSION, ri.PROTOCOL)
+NEW_PREVIEW_PROTOCOL = ri.PROTOCOL
 PREVIEW_MAX_NS = 96 * 60 * 60 * 10**9
 PREVIEW_CHECKPOINT_SECONDS = 30
 READY_NS = 15 * 60 * 10**9
@@ -102,16 +110,21 @@ class RetentionService:
         self._mount: str | None = None
         self._confirmed_base: str | None = None
         self._confirmation_uncertain = False
+        self._admission_uncertain = False
         self._last_wall = 0
         self._loaded = False
         self._recovery_task: asyncio.Task | None = None
         # Set by the single maintenance thread; sampled only after its load exits.
         self._load_phase = ("verify_root", r.LOCK)
         self._read_retryable = False
+        self._preview_protocol = PREVIEW_VERSION
+        self._root_generation: dict | None = None
+        self._owner_fd: int | None = None
+        self._ret2_state: dict | None = None
 
     @classmethod
     async def open(
-        cls, path: Path | str, *, resume: bool = True, defer_load: bool = False
+        cls, path: Path | str, *, resume: bool = True, defer_load: bool = False,
     ) -> RetentionService:
         service = cls(path)
         try:
@@ -165,6 +178,8 @@ class RetentionService:
         return {"status": "recovering"}
 
     def require_loaded(self) -> None:
+        if self._admission_uncertain:
+            raise JobUnavailable("Preview admission checkpoint uncertain; restart to recover")
         if self._confirmation_uncertain:
             raise JobUnavailable("Confirmation checkpoint uncertain; restart to recover")
         if not self._loaded:
@@ -181,6 +196,8 @@ class RetentionService:
                 self.task = asyncio.create_task(self._preview())
             elif job["state"] == "ready":
                 self._ready_deadline = self._deadline(job["expires_ns"])
+            elif job["state"] == "running" and self._preview_protocol == ri.PROTOCOL:
+                self.task = asyncio.create_task(self._apply_ret2())
 
     async def _work(
         self,
@@ -227,6 +244,43 @@ class RetentionService:
         self._mount = self._mount_token(lock.root.fd)
         self._load()
 
+    def _acquire_ret2_owner(self, root: r.Root) -> None:
+        if self._root_generation is None:
+            self._root_generation = ri.volume_identity(root)
+        ri.validate_volume(root, self._root_generation)
+        if self._owner_fd is not None:
+            return
+        fd = os.open(
+            ri.OWNER, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            0o600, dir_fd=root.fd,
+        )
+        try:
+            if not r._regular(os.fstat(fd)):
+                raise r.RetentionError("Unsafe RET-2 ownership lock")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if r._identity(os.fstat(fd)) != r._identity(
+                os.stat(ri.OWNER, dir_fd=root.fd, follow_symlinks=False)
+            ):
+                raise r.RetentionError("RET-2 ownership lock was replaced")
+        except BaseException:
+            os.close(fd)
+            raise
+        self._owner_fd = fd
+
+    @contextmanager
+    def _ret2_inventory(self, *, create: bool = False) -> Iterator[ri.Inventory]:
+        """Every v4 mutation rechecks pinned volume and exclusive ownership."""
+        with r.Root(self.path) as root:
+            self._acquire_ret2_owner(root)
+            ri.validate_volume(root, self._root_generation)
+            if r._identity(os.fstat(self._owner_fd)) != r._identity(
+                os.stat(ri.OWNER, dir_fd=root.fd, follow_symlinks=False)
+            ):
+                raise r.RetentionError("RET-2 ownership lock was replaced")
+            with ri.Inventory.open(root, create=create) as inventory:
+                yield inventory
+            ri.validate_volume(root, self._root_generation)
+
     @staticmethod
     def _mount_token(fd: int) -> str | None:
         """Scope opaque Linux cursors to the same boot, mount namespace and mount."""
@@ -242,6 +296,9 @@ class RetentionService:
         return None
 
     def _release(self) -> None:
+        if self._owner_fd is not None:
+            os.close(self._owner_fd)
+            self._owner_fd = None
         if self._lifetime is not None:
             if self._lifetime.fd is not None:
                 self._lifetime.__exit__()
@@ -366,7 +423,7 @@ class RetentionService:
             confirmed, report, fingerprint = None, None, None
             if current is not None:
                 saved, foreign = self._decode_snapshot(current)
-                if saved.get("version") == PREVIEW_VERSION:
+                if saved.get("version") in PREVIEW_VERSIONS:
                     if preview is not None or "confirmed_base_sha256" in saved:
                         raise r.RetentionError("Conflicting retention checkpoints")
                     migrate, preview = True, current
@@ -375,12 +432,35 @@ class RetentionService:
                         raise r.RetentionError("Unsafe retention job snapshot")
                     report = self._decode_confirmed(saved, foreign)
                     confirmed, fingerprint = saved, hashlib.sha256(current).hexdigest()
+            # A committed v4 admission can precede publication of its JSON
+            # anchor, including the very first admission. Never silently ignore
+            # that database or infer a successor from arbitrary mismatched IDs.
+            if ledger.fd is not None:
+                try:
+                    os.stat(ri.DATABASE, dir_fd=ledger.fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    self._preview_protocol = ri.PROTOCOL
+                    anchor_body = preview
+                    rewrite = lambda: self._load_ret2_checkpoint(anchor_body, fingerprint)
+                    preview = None
+            if preview is not None:
+                saved, foreign = self._decode_snapshot(preview)
+                if saved.get("version") == ri.PROTOCOL:
+                    # v4's immutable admission anchor stays in the separate slot;
+                    # SQLite is the sole authority for approval and later state.
+                    if foreign or saved.get("confirmed_base_sha256") != fingerprint:
+                        raise r.RetentionError("RET-2 checkpoint superseded or volume changed")
+                    self._preview_protocol = ri.PROTOCOL
+                    rewrite = lambda: self._load_ret2(saved)
+                    preview = None
             if preview is not None:
                 saved, foreign = self._decode_snapshot(preview)
                 # A migrated prerelease preview implicitly observed no v1 file.
                 base = saved.pop("confirmed_base_sha256", None)
                 if (
-                    saved.get("version") != PREVIEW_VERSION
+                    saved.get("version") not in PREVIEW_VERSIONS
                     or saved.get("confirmed") is not False
                     or not isinstance(saved.get("id"), str)
                     or (
@@ -401,7 +481,7 @@ class RetentionService:
                 ):
                     self._confirmed_base = base
                     rewrite = self._load_preview(saved, foreign, root)
-            if self.job is None and report is not None:
+            if self.job is None and report is not None and self._preview_protocol != ri.PROTOCOL:
                 assert confirmed is not None
                 self.job, self.report = confirmed, report
                 if confirmed["state"] not in TERMINAL:
@@ -428,6 +508,132 @@ class RetentionService:
                             ledger._check()
                     if rewrite is not None:
                         rewrite()
+
+    def _load_ret2_checkpoint(self, body: bytes | None, fingerprint: str | None) -> None:
+        """Finish only a transactionally recorded admission, never guess a link."""
+        with self._ret2_inventory() as inventory:
+            inventory.read_schema()
+            row = inventory.db.execute("SELECT body FROM state WHERE id=1").fetchone()
+            if row is None or len(row[0]) > 16_384:
+                raise r.RetentionError("Missing RET-2 admission state")
+            raw = json.loads(row[0])
+            state = inventory.load(raw["job"])
+            admission = state.get("admission")
+            saved, foreign = (None, False) if body is None else self._decode_snapshot(body)
+            same = (
+                saved is not None and saved.get("version") == ri.PROTOCOL
+                and inventory.identity(saved) == state["identity"]
+                and saved.get("inventory_generation") == state["generation"]
+            )
+            if admission is None:
+                if not same:
+                    raise r.RetentionError("RET-2 admission anchor does not match inventory")
+                anchor = saved
+            else:
+                try:
+                    anchor = admission["anchor"]
+                    predecessor = admission["predecessor"]
+                    previous_hash = admission["previous_anchor_sha256"]
+                    expected_hash = None if body is None else hashlib.sha256(body).hexdigest()
+                    if (
+                        state["job"]["state"] != "previewing" or state["job"]["confirmed"]
+                        or state["sealed"] or state["done"] or state["windows"]
+                        or state["candidate_count"] or state["candidate_bytes"]
+                        or state["candidate_allocated"]
+                        or inventory.db.execute("SELECT 1 FROM candidates LIMIT 1").fetchone()
+                        or inventory.db.execute("SELECT 1 FROM names LIMIT 1").fetchone()
+                        or anchor.get("version") != ri.PROTOCOL
+                        or anchor.get("state") != "previewing" or anchor.get("confirmed") is not False
+                        or anchor.get("confirmed_base_sha256") != fingerprint
+                        or not same and previous_hash != expected_hash
+                        or same and saved != anchor
+                        or not same and saved is not None
+                        and saved.get("version") not in (*PREVIEW_VERSIONS, ri.PROTOCOL)
+                        or previous_hash is not None and (
+                            not isinstance(previous_hash, str) or len(previous_hash) != 64
+                            or any(c not in "0123456789abcdef" for c in previous_hash)
+                        )
+                    ):
+                        raise ValueError()
+                    inventory.load(anchor)
+                    if predecessor is not None:
+                        if (
+                            predecessor["state"] not in TERMINAL
+                            or not isinstance(predecessor["id"], str)
+                            or type(predecessor["confirmed"]) is not bool
+                        ):
+                            raise ValueError()
+                        self._validate_foreign_report(
+                            {**predecessor["report"], "root": str(self.path)}, str(self.path),
+                        )
+                        if not same and saved is not None and saved.get("version") == ri.PROTOCOL:
+                            if (
+                                predecessor["id"] != saved["id"]
+                                or predecessor["generation"] != saved.get("inventory_generation")
+                                or predecessor["report"]["cutoff_ns"] != saved["cutoff_ns"]
+                            ):
+                                raise ValueError()
+                    elif previous_hash is not None:
+                        raise ValueError()
+                except (KeyError, TypeError, ValueError):
+                    raise r.RetentionError("Invalid RET-2 admission handoff") from None
+            if (
+                foreign or anchor.get("confirmed_base_sha256") != fingerprint
+            ):
+                raise r.RetentionError("RET-2 checkpoint superseded or volume changed")
+            inventory.load(anchor)
+        # No discovery, approval or deletion is admitted until JSON publication
+        # and directory fsync settle. A second crash simply replays this handoff.
+        if not same:
+            self._persist(anchor)
+        self._confirmed_base = fingerprint
+        self._load_ret2(anchor)
+
+    def _load_ret2(self, anchor: dict) -> None:
+        with self._ret2_inventory() as inventory:
+            state = inventory.load(anchor)
+            state.pop("admission", None)
+            job = state["job"]
+            # Historical decisions do not authorize more I/O and must not pin a
+            # successor to an old root generation. Unfinished work still binds
+            # inode + birth time; only mount-local st_dev may change on restart.
+            ri.volume_generation(anchor.get("storage_identity"))
+            if job["state"] not in TERMINAL:
+                ri.validate_volume(inventory.root, anchor["storage_identity"], recovery=True)
+            now = time.time_ns()
+            if job["state"] not in TERMINAL:
+                if not pi.eligible(state["last_active_at"], state["last_started_at"], now):
+                    job.update(state="interrupted", error="RET-2 activity is missing, future or older than 168h")
+                elif job["state"] == "previewing" and now >= job["preview_deadline_ns"]:
+                    job.update(state="failed", error="Preview scan deadline reached")
+                elif job["state"] == "ready" and now >= job["expires_ns"]:
+                    job.update(state="cancelled", error="Preview confirmation window expired")
+                else:
+                    state["last_started_at"] = state["last_active_at"] = now
+                    if job["confirmed"]:
+                        job["last_started_at"] = job["last_active_at"] = now
+                        job["resume_count"] += 1
+                inventory.save(state)
+            pending = inventory.pending()
+            identity = r._identity(os.fstat(inventory.root.fd))
+        self._publish_ret2(state)
+        self._cursor = r.ScanCursor(root_identity=identity, session=pending, done=state["done"])
+        self._progress = r.PreviewProgress(r.Report(job["root"], job["cutoff_ns"]))
+
+    def _publish_ret2(self, state: dict) -> None:
+        self._ret2_state = state
+        self.job = state["job"]
+        self.report = r.Report(**state["apply_report" if self.job["confirmed"] else "report"])
+        self._last_wall = state["last_active_at"]
+
+    @contextmanager
+    def _preview_inventory(self, *, create: bool = False) -> Iterator[pi.Inventory]:
+        if self._preview_protocol == ri.PROTOCOL:
+            with self._ret2_inventory(create=create) as inventory:
+                yield inventory
+        else:
+            with r.Root(self.path) as root, pi.Inventory.open(root, create=create) as inventory:
+                yield inventory
 
     def _decode_confirmed(self, saved: dict, foreign: bool) -> r.Report | None:
         allowed = TERMINAL if foreign else TERMINAL | {"running", "cancelling"}
@@ -524,6 +730,7 @@ class RetentionService:
         if foreign:
             return None
 
+        self._preview_protocol = saved["version"]
         saved["version"] = 1  # The public job schema is unchanged.
         self.job, self.report, self._cursor = saved, report, cursor
         self._progress = progress
@@ -536,13 +743,17 @@ class RetentionService:
             saved.update(state="interrupted", error="Clock moved backwards; preview was not resumed")
         elif state == "previewing" and now >= deadline:
             saved.update(state="failed", error="Preview scan deadline reached")
-        elif state == "ready" and now >= expires:
+        elif state == "ready" and expires is not None and now >= expires:
             saved.update(state="cancelled", error="Preview confirmation window expired")
         elif (
             same_mount and cursor.root_identity is not None
             and cursor.root_identity != r._identity(os.fstat(root.fd))
         ):
             saved.update(state="interrupted", error="Blob root changed since preview")
+        elif self._preview_protocol == PREVIEW_VERSION:
+            # Inventory transactions and recovery activity require EX ownership.
+            # Never reuse a cookie across *any* process replacement.
+            return self._recover_inventory
         elif not same_mount and state == "previewing" and windows:
             # Never trust an old cookie on a different mount. Rebuild the
             # estimate from completed sessions, not partial window counts.
@@ -553,6 +764,51 @@ class RetentionService:
         else:
             return None
         return self._checkpoint_preview
+
+    @pi.retry
+    def _recover_inventory(self) -> None:
+        job = self.job
+        assert job is not None and self.report is not None
+        # Called only by _load under the writer lease, outside HTTP startup.
+        with r.Root(self.path) as root, pi.Inventory.open(root) as inventory:
+            state = inventory.load(job)
+            now = time.time_ns()  # Gate at recovery commit, not initial read.
+            if (
+                state["windows"] < job["windows"]
+                or any(
+                    state["report"][key] < getattr(self.report, key)
+                    for key in r.PREVIEW_COUNTERS
+                )
+                or (
+                    type(state.get("last_started_at")) is int
+                    and state["last_started_at"] < job["preview_started_ns"]
+                )
+            ):
+                raise r.RetentionError("Preview inventory regressed behind its checkpoint")
+            if not pi.eligible(state.get("last_active_at"), state.get("last_started_at"), now):
+                raise r.RetentionError("Preview recovery activity is missing, future or older than 168h")
+            if now < self._last_wall:
+                raise r.RetentionError("Clock moved backwards during preview recovery")
+            if job["state"] == "previewing" and now >= job["preview_deadline_ns"]:
+                raise r.RetentionError("Preview scan deadline reached during recovery")
+            if job["state"] == "ready" and (
+                now >= job["expires_ns"] or not state["done"]
+                or state["report"] != asdict(self.report)
+            ):
+                raise r.RetentionError("Ready preview inventory does not match or has expired")
+            pending = inventory.pending()
+            identity = r._identity(os.fstat(root.fd))
+            state["last_started_at"] = state["last_active_at"] = now
+            inventory.save(state)
+        # Publish only after the durable recovery transaction has succeeded.
+        if job["state"] == "previewing":
+            self.report = r.Report(**state["report"])
+            job["windows"] = state["windows"]
+            self._cursor = r.ScanCursor(
+                root_identity=identity, session=pending, done=state["done"],
+            )
+            self._progress = r.PreviewProgress(r.Report(self.report.root, self.report.cutoff_ns))
+        self._last_wall = now
 
     @classmethod
     def _decode_progress(
@@ -600,9 +856,20 @@ class RetentionService:
     def _save_preview(
         self, job: dict, report: r.Report, cursor: r.ScanCursor, progress: r.PreviewProgress
     ) -> None:
+        self._persist(self._preview_snapshot(job, report, cursor, progress))
+
+    def _preview_snapshot(
+        self, job: dict, report: r.Report, cursor: r.ScanCursor, progress: r.PreviewProgress
+    ) -> dict:
         assert job["confirmed"] is False
-        self._persist({
-            **job, "version": PREVIEW_VERSION, "checkpoint_ns": self._last_wall,
+        if self._preview_protocol == PREVIEW_VERSION:
+            # v3 persists logical progress only; even same-mount process
+            # replacements must enumerate anew. v2 remains byte-compatible.
+            cursor = copy.copy(cursor)
+            cursor.root_cookie = cursor.session_cookie = 0
+            cursor.blobs_identity = None
+        return {
+            **job, "version": self._preview_protocol, "checkpoint_ns": self._last_wall,
             "confirmed_base_sha256": self._confirmed_base,
             "mount": self._mount, "report": asdict(report), "cursor": asdict(cursor),
             "progress": {
@@ -610,16 +877,18 @@ class RetentionService:
                 "report": asdict(progress.report),
                 "baseline": asdict(progress.baseline) if progress.baseline is not None else None,
             },
-        })
+        }
 
     def _checkpoint_preview(self) -> None:
         assert self.job is not None and self.report is not None
         assert self._progress is not None
+        if self._preview_protocol == ri.PROTOCOL:
+            return  # The inventory transaction is already the authoritative checkpoint.
         self._save_preview(self.job, self.report, self._cursor, self._progress)
 
     def _persist(self, saved: dict) -> None:
         body = json.dumps(saved, separators=(",", ":")).encode()
-        preview = saved["version"] == PREVIEW_VERSION
+        preview = saved["version"] in (*PREVIEW_VERSIONS, ri.PROTOCOL)
         limit = PREVIEW_SNAPSHOT_LIMIT if preview else SNAPSHOT_LIMIT
         if len(body) > limit:
             raise r.RetentionError("Retention job checkpoint exceeds size limit")
@@ -796,6 +1065,23 @@ class RetentionService:
                 "recovery_rows": 0,
                 "preview_kind": "live estimate; apply rescans the frozen cutoff",
             }
+            if NEW_PREVIEW_PROTOCOL == ri.PROTOCOL:
+                # Optional generation/owner I/O belongs to maintenance, never
+                # the listener startup path. No fallback to unsafe generations.
+                def identify() -> None:
+                    with r.Root(self.path) as root:
+                        self._acquire_ret2_owner(root)
+
+                try:
+                    await self._work(identify, exclusive=True)
+                except (OSError, r.RetentionError) as exc:
+                    raise JobUnavailable("Online retention root generation unavailable") from exc
+                job.update(
+                    protocol_version=ri.PROTOCOL,
+                    storage_identity=self._root_generation,
+                    inventory_generation=str(uuid.uuid4()),
+                    preview_kind="sealed candidate generations; apply never rescans",
+                )
             # Publish the UUID only once the initial checkpoint is durable.
             # A cancelled requester must not leave a durable job with no task.
             admission = asyncio.create_task(self._admit_preview(job, report, cursor))
@@ -809,6 +1095,15 @@ class RetentionService:
         self, job: dict, report: r.Report, cursor: r.ScanCursor
     ) -> dict:
         progress = r.PreviewProgress(r.Report(report.root, report.cutoff_ns))
+        self._preview_protocol = NEW_PREVIEW_PROTOCOL
+        if self._preview_protocol == ri.PROTOCOL:
+            try:
+                await self._admit_ret2(job, report, cursor, progress)
+            except Exception as exc:
+                # Publication/SQLite commit errors can be ambiguous. Do not let
+                # another request overwrite the only recoverable handoff.
+                self._admission_uncertain = True
+                raise JobUnavailable("Preview admission checkpoint uncertain; restart to recover") from exc
 
         def admit() -> None:
             step = "read_confirmed_checkpoint"
@@ -818,6 +1113,9 @@ class RetentionService:
                 self._confirmed_base = (
                     None if current is None else hashlib.sha256(current).hexdigest()
                 )
+                step = "write_initial_checkpoint"
+                with self._preview_inventory(create=True) as inventory:
+                    inventory.initialize(job, report)
                 step = "write_initial_checkpoint"
                 self._save_preview(job, report, cursor, progress)
             except (r.UnsafeMetadataDirectory, PermissionError) as exc:
@@ -829,13 +1127,82 @@ class RetentionService:
                     raise JobUnavailable("Access denied to retention metadata") from exc
                 raise JobUnavailable(str(exc)) from exc
 
-        await self._work(admit, exclusive=True)
+        if self._preview_protocol != ri.PROTOCOL:
+            await self._work(admit, exclusive=True)
         self.job, self.report, self._cursor = job, report, cursor
         self._progress = progress
         self._scan_deadline = self._deadline(job["preview_deadline_ns"])
         self.cancel_requested.clear()
         self.task = asyncio.create_task(self._preview())
         return self.status()
+
+    async def _admit_ret2(
+        self, job: dict, report: r.Report, cursor: r.ScanCursor, progress: r.PreviewProgress
+    ) -> None:
+        def prepare() -> tuple[dict, dict | None]:
+            with r.Root(self.path) as root, self._metadata(root) as ledger:
+                current = self._read_snapshot(ledger, SNAPSHOT, SNAPSHOT_LIMIT)
+                previous = self._read_snapshot(ledger, PREVIEW_SNAPSHOT, PREVIEW_SNAPSHOT_LIMIT)
+            self._confirmed_base = None if current is None else hashlib.sha256(current).hexdigest()
+            prior = None
+            if self.job is not None:
+                old = copy.deepcopy(self.job)
+                if old["state"] == "ready" and self._expired(self._ready_deadline, old["expires_ns"]):
+                    old.update(state="cancelled", error="Preview confirmation window expired")
+                if old["state"] not in TERMINAL:
+                    raise JobConflict("Previous RET-2 job is not terminal")
+                assert self.report is not None
+                prior = {"job": old, "report": asdict(self.report)}
+            return {
+                "previous_anchor_sha256": None if previous is None else hashlib.sha256(previous).hexdigest(),
+                # Preserve the terminal decision and counters, not a second
+                # inventory/history chain or unbounded diagnostic samples.
+                "predecessor": None if prior is None else {
+                    "id": old["id"], "generation": old.get("inventory_generation"),
+                    "state": old["state"], "confirmed": old["confirmed"],
+                    "report": {
+                        k: v for k, v in prior["report"].items() if k not in {"root", "samples"}
+                    },
+                },
+                "anchor": self._preview_snapshot(job, report, cursor, progress),
+            }, prior
+
+        admission, prior = await self._work(prepare, exclusive=True)
+
+        def stage() -> bool:
+            with self._ret2_inventory(create=True) as inventory:
+                tables = inventory.db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone()
+                if tables is not None:
+                    if prior is None:
+                        raise r.RetentionError("Unanchored RET-2 inventory cannot be replaced")
+                    state = inventory.load(prior["job"])
+                    old = state["job"]
+                    if old["state"] == "ready" and time.time_ns() >= old["expires_ns"]:
+                        old.update(state="cancelled", error="Preview confirmation window expired")
+                        inventory.save(state)
+                    if old != prior["job"] or old["state"] not in TERMINAL:
+                        raise r.RetentionError("RET-2 predecessor terminal decision changed")
+                    if inventory.reclaim(state):
+                        return True
+                # Only one inventory ever exists. Replace its now-empty terminal
+                # state and the bounded predecessor receipt in the SAME commit.
+                inventory.initialize(job, report)
+                state = inventory.load(job)
+                state["admission"] = admission
+                inventory.save(state)
+                return False
+
+        while await self._work(stage, exclusive=True):
+            await asyncio.sleep(0.05)
+
+        def publish() -> None:
+            self._save_preview(job, report, cursor, progress)
+            with self._ret2_inventory() as inventory:
+                state = inventory.load(job)
+                state.pop("admission")
+                inventory.save(state)
+
+        await self._work(publish, exclusive=True)
 
     def _validate_preview(self) -> None:
         if not self.accepting or self.cancel_requested.is_set():
@@ -866,12 +1233,14 @@ class RetentionService:
                     return None
                 if self._expired(self._scan_deadline, job["preview_deadline_ns"]):
                     raise r.RetentionError("Preview scan deadline reached")
+            if not applying and self._preview_protocol in INVENTORY_VERSIONS:
+                return self._inventory_window()
             return r.scan_window(
                 self.path,
                 cursor,
                 report,
                 job["preview_started_ns"],
-                **({} if applying else {"progress": self._progress}),
+                progress=None if applying else self._progress,
             )
 
         def checkpoint() -> None:
@@ -885,35 +1254,124 @@ class RetentionService:
                     break
                 if self._expired(self._scan_deadline, job["preview_deadline_ns"]):
                     raise r.RetentionError("Preview scan deadline reached")
-            items = await self._work(scan_window)
+            durable = not applying and self._preview_protocol in INVENTORY_VERSIONS
+            items = await self._work(scan_window, exclusive=durable)
             if items is None:
                 break
-            job["windows"] += 1
+            if not durable:
+                job["windows"] += 1
             if not applying and self.accepting and time.monotonic() >= checkpoint_at:
+                self._preview_stage = "periodic_checkpoint"
                 await self._work(checkpoint, exclusive=True)
+                self._preview_stage = "scan"
                 checkpoint_at = time.monotonic() + PREVIEW_CHECKPOINT_SECONDS
             if applying and items and not self.cancel_requested.is_set():
                 await self._batch(items)
             else:
-                await asyncio.sleep(0.001)
+                # Inventory commits take the writer lease too. Give foreground
+                # work the same inter-batch interval as confirmed EX batches.
+                await asyncio.sleep(0.05 if durable else 0.001)
+
+    @pi.retry
+    def _inventory_window(self) -> list[r.Candidate]:
+        job, report, progress = self.job, self.report, self._progress
+        assert job is not None and report is not None and progress is not None
+        cursor = copy.deepcopy(self._cursor)
+        report, progress = copy.deepcopy(report), copy.deepcopy(progress)
+        with self._preview_inventory() as inventory:
+            state = inventory.load(job)
+            progress.inventory = inventory
+            try:
+                if inventory.cleaning is not None:
+                    # Do not discover another session until EOF cleanup has
+                    # reclaimed the previous one's keys. At most 512 rows per
+                    # lease; a crash cannot re-enter a partly reclaimed scan.
+                    inventory.cleanup()
+                    cursor.session = None
+                    cursor.session_cookie = 0
+                    cursor.blobs_identity = None
+                    items = []
+                else:
+                    items = r.scan_window(
+                        self.path, cursor, report, job["preview_started_ns"],
+                        progress=progress,
+                    )
+                    if isinstance(inventory, ri.Inventory):
+                        captured = []
+                        assert self._root_generation is not None
+                        for item in items:
+                            outcome = inventory.add(
+                                item, root_device=self._root_generation["root_device"],
+                            )
+                            if outcome is not None:
+                                # scan_window already counted this provisional
+                                # candidate. Commit only successfully captured
+                                # membership, counters and diagnostic samples.
+                                report.files -= 1
+                                report.logical_bytes -= item.fp[2]
+                                report.allocated_bytes -= item.allocated
+                                setattr(report, outcome, getattr(report, outcome) + 1)
+                                if item.uri in report.samples:
+                                    report.samples.remove(item.uri)
+                                continue
+                            captured.append(item)
+                            state["candidate_count"] += 1
+                            state["candidate_bytes"] += item.fp[2]
+                            state["candidate_allocated"] += item.allocated
+                        items = captured
+            finally:
+                progress.inventory = None
+            now = time.time_ns()
+            if now < state["last_active_at"]:
+                raise r.RetentionError("Clock moved backwards during preview")
+            if now >= job["preview_deadline_ns"]:
+                raise r.RetentionError("Preview scan deadline reached")
+            if inventory.changed or cursor.done != state["done"]:
+                state["last_active_at"] = now
+            state.update(
+                report=asdict(report), windows=job["windows"] + 1,
+                done=cursor.done, cleaning=inventory.cleaning,
+            )
+            if self._preview_protocol == ri.PROTOCOL:
+                state["job"] = {**job, "windows": state["windows"]}
+            inventory.save(state)
+        # Do not expose uncommitted counters/EOF to status, cancellation, or
+        # checkpoints. An uncertain commit fails maintenance, never replays it.
+        self.report, self._progress = report, progress
+        self._cursor.__dict__.update(cursor.__dict__)
+        job["windows"] = state["windows"]
+        return items
 
     async def _preview(self) -> None:
         job = self.job
         assert job is not None
         prior_error: Exception | None = None
+        self._preview_stage = "validation"
         try:
             if self.accepting and not self.cancel_requested.is_set():
                 await self._work(self._validate_preview)
+            self._preview_stage = "scan"
             await self._scan(applying=False)
             self._clock()
             if self._expired(self._scan_deadline, job["preview_deadline_ns"]):
                 raise r.RetentionError("Preview scan deadline reached")
         except Exception as exc:  # noqa: BLE001 - Fail the preview without exposing arbitrary error text.
             prior_error = exc
+            error, errno_value = _checkpoint_error_fields(exc)
+            logger.error(
+                "retention_preview_failed stage=%s errno=%s error=%s",
+                self._preview_stage,
+                errno_value,
+                error,
+            )
             outcome = {"state": "failed", "error": self._error(exc)}
         else:
             outcome = {}
         async with self.guard:
+            if self.job is not None and self.job["state"] in TERMINAL:
+                # Protocol-4 cancellation may already have committed while this
+                # worker was draining its admitted scan window.
+                return
             if self.cancel_requested.is_set():
                 outcome = {"state": "cancelled", "phase": "finished", "error": None}
             elif not self.accepting:
@@ -937,7 +1395,24 @@ class RetentionService:
         def save() -> bool:
             if not self.accepting and outcome["state"] != "cancelled":
                 return False
-            self._save_preview({**job, **outcome}, report, self._cursor, progress)
+            if self._preview_protocol == ri.PROTOCOL:
+                with self._ret2_inventory() as inventory:
+                    state = inventory.load(job)
+                    if outcome["state"] == "ready":
+                        if (
+                            not state["done"] or state["cleaning"] is not None
+                            or state["candidate_count"] != report.files
+                            or state["candidate_bytes"] != report.logical_bytes
+                            or state["candidate_allocated"] != report.allocated_bytes
+                        ):
+                            raise r.RetentionError("Incomplete RET-2 inventory seal")
+                        state["sealed"] = True
+                        outcome["ready_at"] = outcome["expires_ns"] - READY_NS
+                    state["job"] = {**job, **outcome}
+                    state["last_active_at"] = time.time_ns()
+                    inventory.save(state)
+            else:
+                self._save_preview({**job, **outcome}, report, self._cursor, progress)
             return True
 
         try:
@@ -982,6 +1457,12 @@ class RetentionService:
             self.status(job_id)
             job = self.job
             assert job is not None
+            if (
+                self._preview_protocol == ri.PROTOCOL
+                and job["confirmed"] and confirmation == "prune"
+            ):
+                # Observational replay: no renewed approval, activity or worker.
+                return self.status(job_id)
             if not self.accepting or job["state"] != "ready":
                 raise JobConflict("Only a current ready preview may start")
             if self.cancel_requested.is_set():
@@ -1012,6 +1493,42 @@ class RetentionService:
         report = self.report
         assert report is not None
         confirmed = {**job, "confirmed": True, "state": "running", "phase": "checkpoint"}
+        if self._preview_protocol == ri.PROTOCOL:
+            def approve() -> dict:
+                with self._ret2_inventory() as inventory:
+                    state = inventory.load(job)
+                    now = time.time_ns()
+                    current = state["job"]
+                    if (
+                        current["state"] != "ready" or not state["sealed"]
+                        or state["approval"] is not None
+                        or not current["ready_at"] <= now < current["expires_ns"]
+                        or self.cancel_requested.is_set() or not self.accepting
+                    ):
+                        raise JobConflict("RET-2 inventory is not ready for approval")
+                    confirmed.update(
+                        approved_at=now, first_started_at=now, last_started_at=now,
+                        last_active_at=now, resume_count=0, unresolved=0, phase="delete",
+                    )
+                    state.update(
+                        job=confirmed, last_active_at=now, last_started_at=now,
+                        approval={
+                            "id": job["id"], "generation": state["generation"],
+                            "cutoff_ns": job["cutoff_ns"], "storage_identity": state["storage_identity"],
+                            "approved_at": now,
+                        },
+                        apply_report=asdict(r.Report(str(self.path), job["cutoff_ns"])),
+                    )
+                    inventory.save(state)
+                return state
+            try:
+                state = await self._work(approve, exclusive=True)
+            except Exception as exc:
+                self._confirmation_uncertain = True
+                raise JobUnavailable("Approval commit uncertain; restart to recover this UUID") from exc
+            self._publish_ret2(state)
+            self.task = asyncio.create_task(self._apply_ret2())
+            return self.status()
         try:
             await self._work(lambda: self._save_confirmed(confirmed, report), exclusive=True)
         except Exception as exc:  # A post-replace failure is ambiguous.
@@ -1035,6 +1552,183 @@ class RetentionService:
         await self._work(admitted, exclusive=True)
         await self._work(self._save, exclusive=True)
         await asyncio.sleep(0.05)
+
+    def _ret2_matches(self, root: r.Root, row: tuple) -> bool | None:
+        """None is absence, False is a changed physical generation."""
+        address = r.exact_address(os.fsdecode(row[0]))
+        try:
+            with root.blobs(address.session) as fd:
+                st = os.stat(address.filename, dir_fd=fd, follow_symlinks=False)
+                assert self.job is not None and self._root_generation is not None
+                expected = ri.Inventory.fingerprint(
+                    row, self.job, self._root_generation["root_device"],
+                )
+                return (
+                    r._regular(st) and r.fingerprint(st) == expected
+                    and ri.birth_ns(fd, address.filename) == row[2]
+                )
+        except FileNotFoundError:
+            return None
+
+    def _ret2_batch(self) -> bool:
+        """One bounded EX lease; all logical effects commit per candidate.
+
+        The filesystem and SQLite are intentionally not claimed atomic. A crash
+        in their gap leaves an intent and must not manufacture deletion credit.
+        No use of legacy recovery_page/_unlink (which settle absent names).
+        """
+        if not self.accepting or self.cancel_requested.is_set():
+            return False
+        job = self.job
+        assert job is not None
+        with self._ret2_inventory() as inventory:
+            state = inventory.load(job)
+            if state["job"]["state"] != "running":
+                self._publish_ret2(state)
+                return False
+            rows = inventory.rows()
+        if not rows:
+            with self._ret2_inventory() as inventory:
+                state = inventory.load(job)
+                report = state["apply_report"]
+                settled = sum(report[key] for key in ("deleted", "changed", "skipped", "errors"))
+                if settled != state["candidate_count"]:
+                    raise r.RetentionError("Sealed membership and settlement accounting disagree")
+                state["job"].update(
+                    state="interrupted" if state["job"].get("unresolved", 0) else "completed",
+                    phase="finished",
+                    error="Unresolved deletion intents; no credit for uncertain outcomes"
+                    if state["job"].get("unresolved", 0) else None,
+                )
+                inventory.save(state)
+            self._publish_ret2(state)
+            return False
+        started = time.monotonic_ns()
+        for row in rows:
+            ri.Inventory.validate_row(row, job)
+            if not self.accepting or self.cancel_requested.is_set():
+                break
+            # Establish intent in its own durable transaction before even
+            # writing the expiry tombstone, and never admit a legacy record.
+            with self._ret2_inventory() as inventory:
+                state = inventory.load(job)
+                if state["job"]["state"] != "running":
+                    return False
+                match = self._ret2_matches(inventory.root, row)
+                if match is not True:
+                    inventory.settle(
+                        state, row, "changed" if match is False
+                        else "unresolved" if row[4] == "intent" else "skipped",
+                    )
+                elif row[4] == "pending":
+                    with r.Ledger(inventory.root, writable=True) as ledger:
+                        record = ledger.db.execute(
+                            "SELECT dev,ino,size,mtime_ns,ctime_ns,pending FROM expiry WHERE uri=?",
+                            (os.fsdecode(row[0]),),
+                        ).fetchone()
+                        # A fresh sealed preview and approval may reclaim an
+                        # original file left by a cancelled tombstone/unlink gap.
+                        # The tombstone is not authority; mismatched replacements
+                        # and settled records remain untouched.
+                        if record is not None and (
+                            tuple(record[1:5]) != tuple(json.loads(row[1]))[1:5]
+                            or record[5] != 1
+                        ):
+                            inventory.settle(state, row, "skipped")
+                        else:
+                            inventory.db.execute(
+                                "UPDATE candidates SET status='intent' WHERE uri=? AND status='pending'",
+                                (row[0],),
+                            )
+                            row = (*row[:4], "intent")
+                            inventory.touch(state)
+                            inventory.save(state)
+                perform = match is True and row[4] == "intent"
+            self._publish_ret2(state)
+            if perform:
+                with self._ret2_inventory() as inventory:
+                    state = inventory.load(job)
+                    root = inventory.root
+                    with root.checked_batch(), r.Ledger(root, writable=True) as ledger:
+                        assert self._root_generation is not None
+                        item = r.Candidate(
+                            os.fsdecode(row[0]),
+                            ri.Inventory.fingerprint(row, job, self._root_generation["root_device"]),
+                            row[3],
+                        )
+                        record = ledger.db.execute(
+                            "SELECT dev,ino,size,mtime_ns,ctime_ns,pending FROM expiry WHERE uri=?",
+                            (item.uri,),
+                        ).fetchone()
+                        match = self._ret2_matches(root, row)
+                        if match is not True:
+                            inventory.settle(state, row, "changed" if match is False else "unresolved")
+                        elif record is not None and (
+                            tuple(record[1:5]) != item.fp[1:] or record[5] != 1
+                        ):
+                            inventory.settle(state, row, "unresolved")
+                        else:
+                            if record is None:
+                                ledger.journal([item])  # tombstone durable before unlink
+                            address = r.exact_address(item.uri)
+                            with root.blobs(address.session) as fd:
+                                # Same exclusive coordinator lease as validation;
+                                # Cooperative writers are excluded by the lifetime
+                                # root flock and this exclusive coordinator lease.
+                                if self._ret2_matches(root, row) is not True:
+                                    raise r.RetentionError("Candidate changed under writer exclusion")
+                                os.unlink(address.filename, dir_fd=fd)
+                                os.fsync(fd)
+                            ledger.db.execute("UPDATE expiry SET pending=0 WHERE uri=?", (item.uri,))
+                            ledger.commit()
+                            inventory.settle(state, row, "deleted")
+                self._publish_ret2(state)
+            # One slow fsync cannot be preempted. Do not admit another candidate
+            # after the soft budget; release the EX lease and yield instead.
+            if time.monotonic_ns() - started >= 10_000_000:
+                break
+        return True
+
+    async def _apply_ret2(self) -> None:
+        try:
+            while self.accepting and not self.cancel_requested.is_set():
+                self._clock()
+                if not await self._work(self._ret2_batch, exclusive=True):
+                    return
+                await asyncio.sleep(0.05)
+        except Exception as exc:  # An uncertain commit is never retried in this lifetime.
+            logger.error("RET-2 checkpoint unavailable (%s)", type(exc).__name__)
+            self._confirmation_uncertain = True
+
+    async def _cancel_ret2(self) -> dict:
+        """Serialize after any admitted batch, commit before acknowledging."""
+        def persist() -> dict:
+            job = self.job
+            assert job is not None
+            with self._ret2_inventory() as inventory:
+                state = inventory.load(job)
+                if state["job"]["state"] not in TERMINAL:
+                    state["job"].update(
+                        state="cancelled", phase="finished", error=None,
+                        cancelled_at=time.time_ns(),
+                    )
+                    if state["job"]["confirmed"]:
+                        for row in inventory.rows():
+                            if row[4] == "intent":
+                                ri.Inventory.validate_row(row, job)
+                                match = self._ret2_matches(inventory.root, row)
+                                inventory.settle(
+                                    state, row, "unresolved" if match is None
+                                    else "changed" if match is False else "skipped",
+                                )
+                    inventory.save(state)
+            self._publish_ret2(state)
+            return self.status()
+        try:
+            return await self._work(persist, exclusive=True)
+        except Exception as exc:
+            self._confirmation_uncertain = True
+            raise JobUnavailable("Cancellation commit uncertain; restart to recover this UUID") from exc
 
     async def _apply(self) -> None:
         job = self.job
@@ -1102,17 +1796,31 @@ class RetentionService:
             assert job is not None
             # The outcome is already decided while its final checkpoint is in flight.
             if job["state"] in TERMINAL or self._terminal is not None:
-                return self.status()
-            self.cancel_requested.set()
-            if job["confirmed"]:
-                job["state"] = "cancelling"
-                return self.status()
+                if self._preview_protocol != ri.PROTOCOL:
+                    return self.status()
+                result = self.status()
+            elif self._preview_protocol == ri.PROTOCOL:
+                self.cancel_requested.set()
+                cancellation = asyncio.create_task(self._cancel_ret2())
+                try:
+                    result = await asyncio.shield(cancellation)
+                except asyncio.CancelledError:
+                    await cancellation
+                    raise
             task = self.task
-            if job["state"] == "ready" or task is None or task.done():
-                await self._finish_preview({"state": "cancelled", "phase": "finished", "error": None})
-                return self._preview_cancel_status(job_id)
+            if self._preview_protocol != ri.PROTOCOL:
+                self.cancel_requested.set()
+                if job["confirmed"]:
+                    job["state"] = "cancelling"
+                    return self.status()
+                if job["state"] == "ready" or task is None or task.done():
+                    await self._finish_preview({"state": "cancelled", "phase": "finished", "error": None})
+                    return self._preview_cancel_status(job_id)
         # Wait outside the guard for the admitted scan window and persistence.
-        await asyncio.shield(task)
+        if task is not None:
+            await asyncio.shield(task)
+        if self._preview_protocol == ri.PROTOCOL:
+            return result
         return self._preview_cancel_status(job_id)
 
     def _preview_cancel_status(self, job_id: str) -> dict:
@@ -1128,6 +1836,7 @@ class RetentionService:
             if (
                 self.job is not None and self.job["confirmed"]
                 and self.job["state"] not in TERMINAL and self._terminal is None
+                and self._preview_protocol != ri.PROTOCOL
             ):
                 self.cancel_requested.set()
                 self.job["state"] = "cancelling"
