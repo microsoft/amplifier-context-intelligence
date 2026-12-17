@@ -360,6 +360,7 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
     server_host: str = "0.0.0.0"
     server_port: int = 8000
+
     # Gunicorn worker timeouts (run() in main.py). Both were hardcoded until
     # the incident below made that a problem: a durable-spool boot whose
     # crash-recovery work is legitimately O(backlog size) (see

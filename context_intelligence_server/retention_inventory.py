@@ -75,15 +75,23 @@ def volume_identity(root: r.Root) -> dict:
     return identity
 
 
-def validate_volume(root: r.Root, identity: dict) -> None:
+def volume_generation(identity: dict) -> tuple[int, int]:
+    """Validate persisted evidence without treating a mount number as durable."""
     if (
         not isinstance(identity, dict)
         or set(identity) != {"root_device", "root_inode", "root_birth_ns"}
         or any(type(v) is not int for v in identity.values())
         or identity["root_device"] < 0 or identity["root_inode"] <= 0
         or identity["root_birth_ns"] <= 0
-        or volume_identity(root) != identity
     ):
+        raise r.RetentionError("Invalid RET-2 root generation")
+    return identity["root_inode"], identity["root_birth_ns"]
+
+
+def validate_volume(root: r.Root, identity: dict, *, recovery: bool = False) -> None:
+    generation = volume_generation(identity)
+    observed = volume_identity(root)
+    if volume_generation(observed) != generation or not recovery and observed != identity:
         raise r.RetentionError("RET-2 root generation mismatch")
     root.check()
 
@@ -213,17 +221,33 @@ class Inventory(pi.Inventory):
             raise r.RetentionError("Invalid RET-2 durable state") from None
         return state
 
-    def add(self, item: r.Candidate) -> None:
+    def add(self, item: r.Candidate, *, root_device: int) -> str | None:
+        """Capture provenance and birth time, counting only descendant read errors."""
         address = r.exact_address(item.uri)
-        with self.root.blobs(address.session) as fd:
-            st = os.stat(address.filename, dir_fd=fd, follow_symlinks=False)
-            generation = birth_ns(fd, address.filename)
-            if not r._regular(st) or r.fingerprint(st) != item.fp:
-                raise r.RetentionError("Candidate changed during inventory transaction")
+        scanning = self.root._scanning
+        self.root._scanning = True
+        try:
+            with self.root.blobs(address.session) as fd:
+                with r._scan_access():
+                    st = os.stat(address.filename, dir_fd=fd, follow_symlinks=False)
+                    generation = birth_ns(fd, address.filename)
+                if not r._regular(st) or r.fingerprint(st) != item.fp:
+                    raise r.RetentionError("Candidate changed during inventory transaction")
+        except r._ScanAccessError as exc:
+            return "skipped" if isinstance(
+                exc.error, (FileNotFoundError, NotADirectoryError),
+            ) else "errors"
+        finally:
+            self.root._scanning = scanning
+        # Device numbers are process/mount-local. Tag root-relative generations
+        # at capture, not by comparing numbers with the job's original mount
+        # after restart. An independent device may reuse that original number.
+        fp = (0, *item.fp[1:], "root") if item.fp[0] == root_device else (*item.fp, "device")
         self.db.execute(
             "INSERT INTO candidates VALUES (?,?,?,?, 'pending')",
-            (os.fsencode(item.uri), json.dumps(item.fp), generation, item.allocated),
+            (os.fsencode(item.uri), json.dumps(fp), generation, item.allocated),
         )
+        return None
 
     def rows(self) -> list[tuple]:
         # Two index seeks, never an OFFSET or a filtered full-table scan.
@@ -257,7 +281,7 @@ class Inventory(pi.Inventory):
         pending = self.pending()
         if pending is not None:
             self.cleaning = pending
-            self.cleanup(pi.CLEANUP_BATCH)
+            self.cleanup()
             state["cleaning"] = self.cleaning
             self.save(state)
             return True
@@ -278,8 +302,11 @@ class Inventory(pi.Inventory):
             r.exact_address(os.fsdecode(row[0]))
             fp = json.loads(row[1])
             if (
-                not isinstance(fp, list) or len(fp) != 5
-                or any(type(v) is not int or v < 0 for v in fp)
+                not isinstance(fp, list) or len(fp) not in {5, 6}
+                or any(type(v) is not int or v < 0 for v in fp[:5])
+                or len(fp) == 6 and (
+                    fp[5] not in {"root", "device"} or fp[5] == "root" and fp[0] != 0
+                )
                 or fp[3] >= job["cutoff_ns"] or fp[4] > job["preview_started_ns"]
                 or type(row[2]) is not int or row[2] <= 0
                 or type(row[3]) is not int or row[3] < 0
@@ -288,6 +315,16 @@ class Inventory(pi.Inventory):
                 raise ValueError()
         except (ValueError, TypeError):
             raise r.RetentionError("Invalid sealed candidate generation") from None
+
+    @staticmethod
+    def fingerprint(row: tuple, job: dict, root_device: int) -> tuple:
+        """Resolve tagged provenance; retain compatibility with five-number rows."""
+        saved = json.loads(row[1])
+        fp = tuple(saved[:5])
+        relative = saved[5] == "root" if len(saved) == 6 else (
+            fp[0] == job["storage_identity"]["root_device"]
+        )
+        return (root_device, *fp[1:]) if relative else fp
 
     def settle(self, state: dict, row: tuple, outcome: str) -> None:
         uri, fp, _, allocated, previous = row

@@ -19,7 +19,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -131,11 +131,29 @@ def _open_absolute(path: Path) -> int:
         raise
 
 
+class _ScanAccessError(Exception):
+    """An isolated descendant read, never inventory I/O or a root guard."""
+
+    def __init__(self, error: OSError):
+        self.error = error
+
+
+@contextmanager
+def _scan_access() -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            raise  # The enclosing inventory transaction must roll back first.
+        raise _ScanAccessError(exc) from exc
+
+
 class Root:
     def __init__(self, path: Path | str):
         self.path = Path(path).expanduser().resolve(strict=True)
         self.fd = _open_absolute(self.path)
         self._inside_checked_batch = False
+        self._scanning = False
 
     def check(self) -> None:
         if self._inside_checked_batch:
@@ -166,6 +184,9 @@ class Root:
 
     @contextmanager
     def blobs(self, session: str, *, create: bool = False) -> Iterator[int]:
+        # Only descendant access errors are countable during discovery. Keep
+        # root checks, closes and the caller's body outside this boundary.
+        access = _scan_access if self._scanning else nullcontext
         component(session)
         self.check()
         if create:
@@ -173,24 +194,27 @@ class Root:
                 os.mkdir(session, dir_fd=self.fd)
             except FileExistsError:
                 pass
-        session_fd = os.open(session, _DIR, dir_fd=self.fd)
+        with access():
+            session_fd = os.open(session, _DIR, dir_fd=self.fd)
         try:
             if create:
                 try:
                     os.mkdir("blobs", dir_fd=session_fd)
                 except FileExistsError:
                     pass
-            fd = os.open("blobs", _DIR, dir_fd=session_fd)
+            with access():
+                fd = os.open("blobs", _DIR, dir_fd=session_fd)
             try:
                 self.check()
-                if _identity(
-                    os.stat(session, dir_fd=self.fd, follow_symlinks=False)
-                ) != _identity(os.fstat(session_fd)):
-                    raise RetentionError("Session directory changed")
-                if _identity(
-                    os.stat("blobs", dir_fd=session_fd, follow_symlinks=False)
-                ) != _identity(os.fstat(fd)):
-                    raise RetentionError("Blobs directory changed")
+                with access():
+                    if _identity(
+                        os.stat(session, dir_fd=self.fd, follow_symlinks=False)
+                    ) != _identity(os.fstat(session_fd)):
+                        raise RetentionError("Session directory changed")
+                    if _identity(
+                        os.stat("blobs", dir_fd=session_fd, follow_symlinks=False)
+                    ) != _identity(os.fstat(fd)):
+                        raise RetentionError("Blobs directory changed")
                 yield fd
                 self.check()
                 if _identity(
@@ -913,6 +937,19 @@ def _directory_entries(fd: int, cookie: int) -> Iterator[Iterator[tuple[str, int
             raise OSError(ctypes.get_errno(), "closedir failed")
 
 
+def _session_entries(fd: int, cookie: int) -> Iterator[tuple[str, int]]:
+    """Classify only directory open/read errors, not consumer or close errors."""
+    with ExitStack() as stack:
+        with _scan_access():
+            entries = stack.enter_context(_directory_entries(fd, cookie))
+        while True:
+            with _scan_access():
+                entry = next(entries, None)
+            if entry is None:
+                return
+            yield entry
+
+
 def _root_entry_stat(fd: int, name: str, *, preview: bool) -> os.stat_result:
     # Retry just this read, never the surrounding directory stream or close.
     retries = 2 if preview else 0
@@ -958,6 +995,7 @@ def scan_window(
         cursor.session = None
 
     with Root(path) as root:
+        root._scanning = inventory is not None
         identity = _identity(os.fstat(root.fd))
         if cursor.root_identity is not None and cursor.root_identity != identity:
             raise RetentionError("Blob root changed between scan windows")
@@ -978,6 +1016,9 @@ def scan_window(
                                 st = _root_entry_stat(
                                     root.fd, name, preview=progress is not None
                                 )
+                            except (ValueError, FileNotFoundError):
+                                report.skipped += 1
+                            else:
                                 if stat.S_ISDIR(st.st_mode):
                                     cursor.root_cookie = cookie
                                     cursor.session = name
@@ -988,8 +1029,6 @@ def scan_window(
                                     if inventory is not None:
                                         inventory.mark(name, done=False)
                                     break
-                                report.skipped += 1
-                            except (ValueError, FileNotFoundError):
                                 report.skipped += 1
                             if inventory is not None:
                                 inventory.mark(name)
@@ -1011,7 +1050,7 @@ def scan_window(
                         finish_session()
                         continue
                     cursor.blobs_identity = identity
-                    with _directory_entries(fd, cursor.session_cookie) as entries:
+                    with closing(_session_entries(fd, cursor.session_cookie)) as entries:
                         for name, cookie in entries:
                             inspected += 1
                             cursor.session_cookie = cookie
@@ -1049,8 +1088,10 @@ def scan_window(
                                                 report.samples.append(item.uri)
                                 except (ValueError, FileNotFoundError):
                                     report.skipped += 1
-                                except OSError:
-                                    if inventory is not None:
+                                except OSError as exc:
+                                    if inventory is not None and exc.errno in (
+                                        errno.EAGAIN, errno.EWOULDBLOCK,
+                                    ):
                                         raise
                                     report.errors += 1
                                 if inventory is not None:
@@ -1058,14 +1099,18 @@ def scan_window(
                             if full():
                                 return items
                         finish_session()
-            except (FileNotFoundError, NotADirectoryError):
-                report.skipped += 1
-                finish_session()
-            except OSError:
-                if inventory is not None:
-                    raise
-                # ELOOP and unsafe directories are skipped, never followed.
-                report.errors += 1
+            except (OSError, _ScanAccessError) as exc:
+                if isinstance(exc, OSError):
+                    if inventory is not None:
+                        raise
+                    error = exc
+                else:
+                    error = exc.error
+                if isinstance(error, (FileNotFoundError, NotADirectoryError)):
+                    report.skipped += 1
+                else:
+                    # ELOOP and inaccessible descendants are never followed.
+                    report.errors += 1
                 finish_session()
     return items
 

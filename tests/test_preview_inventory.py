@@ -1,4 +1,4 @@
-"""Protocol-3 preview recovery on disposable real SQLite/filesystem volumes."""
+"""Inventory-backed preview recovery on disposable SQLite/filesystem volumes."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ import pytest
 
 from context_intelligence_server import blob_retention as r
 from context_intelligence_server import preview_inventory as pi
+from context_intelligence_server import retention_inventory as ri
 from context_intelligence_server import retention_service as rs
 from context_intelligence_server.blob_keys import MAX_KEY_BYTES
 from context_intelligence_server.utils import fold_name
@@ -30,9 +31,27 @@ DAY = 86400 * 10**9
 
 
 @pytest.fixture(autouse=True)
-def legacy_preview_protocol(monkeypatch):
+def legacy_preview_protocol(monkeypatch, request):
     """Keep exercising state written by the previously shipped v3 server."""
-    monkeypatch.setattr(rs, "NEW_PREVIEW_PROTOCOL", rs.PREVIEW_VERSION)
+    if "default_preview_protocol" not in request.fixturenames:
+        monkeypatch.setattr(rs, "NEW_PREVIEW_PROTOCOL", rs.PREVIEW_VERSION)
+
+
+@pytest.fixture
+def default_preview_protocol():
+    """Exercise the real new-job default, not the legacy autouse override."""
+    assert rs.NEW_PREVIEW_PROTOCOL == ri.PROTOCOL
+
+
+@pytest.fixture
+def ordered_entries(monkeypatch):
+    @contextmanager
+    def ordered(fd, cookie):
+        names = sorted(os.listdir(fd))
+        yield iter((name, i + 1) for i, name in enumerate(names) if i >= cookie)
+
+    monkeypatch.setattr(r, "_directory_entries", ordered)
+    return ordered
 
 
 def tree(root, sessions=1, files=83):
@@ -83,6 +102,232 @@ async def complete(service):
     service.resume_preview()
     await asyncio.wait_for(service.task, timeout=10)
     assert service.status()["state"] == "ready", service.status()
+
+
+@pytest.mark.usefixtures("default_preview_protocol")
+@pytest.mark.parametrize("error", [errno.EACCES, errno.EIO])
+@pytest.mark.parametrize(
+    "location,expected_files",
+    [("session_open", 6), ("file_stat", 8), ("session_iter", 7)],
+)
+async def test_default_preview_counts_access_errors_and_continues_after_restart(
+    tmp_path, monkeypatch, ordered_entries, location, expected_files, error
+):
+    original = tree(tmp_path, sessions=3, files=3)
+    bad_session = r._identity((tmp_path / "s001").stat())
+    bad_blobs = r._identity((tmp_path / "s001" / "blobs").stat())
+    open_file, entry_stat = os.open, r._root_entry_stat
+    failures = []
+
+    def fail():
+        failures.append(location)
+        raise OSError(error, "private fixture access failure")
+
+    def denied_open(name, flags, mode=0o777, *, dir_fd=None):
+        if (
+            location == "session_open" and name == "blobs"
+            and dir_fd is not None and r._identity(os.fstat(dir_fd)) == bad_session
+        ):
+            fail()
+        return open_file(name, flags, mode, dir_fd=dir_fd)
+
+    def denied_stat(fd, name, *, preview):
+        identity = r._identity(os.fstat(fd))
+        if location == "file_stat" and identity == bad_blobs and name == "f001.json":
+            fail()
+        return entry_stat(fd, name, preview=preview)
+
+    @contextmanager
+    def denied_entries(fd, cookie):
+        if location == "session_iter" and r._identity(os.fstat(fd)) == bad_blobs:
+            def entries():
+                yield "f000.json", 1
+                fail()
+
+            yield entries()
+        else:
+            with ordered_entries(fd, cookie) as entries:
+                yield entries
+
+    admitted = await seed(tmp_path)
+    assert admitted["protocol_version"] == ri.PROTOCOL
+    monkeypatch.setattr(os, "open", denied_open)
+    monkeypatch.setattr(r, "_root_entry_stat", denied_stat)
+    monkeypatch.setattr(r, "_directory_entries", denied_entries)
+    service = await rs.RetentionService.open(tmp_path, resume=False)
+    try:
+        for _ in range(12):
+            await service._work(service._inventory_window, exclusive=True)
+            if service.status()["report"]["errors"]:
+                break
+        partial = service.status()
+        assert partial["state"] == "previewing" and not service._cursor.done
+        assert partial["report"]["errors"] == 1 and failures == [location]
+    finally:
+        await service.close()
+    service = await rs.RetentionService.open(tmp_path, resume=False)
+    try:
+        assert service.status()["report"] == partial["report"]
+        await complete(service)
+        final = service.status()
+        assert failures == [location]
+        assert final["report"]["errors"] == 1
+        assert final["report"]["files"] == expected_files
+        assert final["report"]["logical_bytes"] == expected_files * len(next(iter(original.values())))
+        assert final["report"]["deleted"] == 0 and not final["confirmed"]
+        with sqlite3.connect(tmp_path / r.METADATA / ri.DATABASE) as db:
+            saved = json.loads(db.execute("SELECT body FROM state").fetchone()[0])
+            assert saved["sealed"] and saved["candidate_count"] == expected_files
+            assert db.execute("SELECT count(*) FROM candidates").fetchone()[0] == expected_files
+            assert db.execute("SELECT count(*) FROM names WHERE done=0").fetchone()[0] == 0
+    finally:
+        await service.close()
+    service = await rs.RetentionService.open(tmp_path, resume=False)
+    try:
+        assert service.status()["report"] == final["report"]
+        assert failures == [location]  # Completed/error markers are not recounted.
+        assert all(path.read_bytes() == body for path, body in original.items())
+    finally:
+        await service.close()
+
+
+@pytest.mark.usefixtures("default_preview_protocol")
+@pytest.mark.parametrize("method", ["contains", "mark", "finish", "session_mark"])
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ENOSPC, errno.ENOENT])
+async def test_default_scan_inventory_errors_rollback_not_counted(
+    tmp_path, monkeypatch, ordered_entries, method, error
+):
+    tree(tmp_path, files=3)
+    await seed(tmp_path)
+    service = await rs.RetentionService.open(tmp_path, resume=False)
+    operation_name = "mark" if method == "session_mark" else method
+    operation = getattr(pi.Inventory, operation_name)
+    calls = []
+
+    def failed(self, *args, **kwargs):
+        result = operation(self, *args, **kwargs)
+        # Fail inside the session, where a broad per-session catch would hide it.
+        if method in ("finish", "session_mark") or len(args) > 1:
+            calls.append(method)
+            raise OSError(error, "private inventory failure")
+        return result
+
+    try:
+        before, cursor = service.status(), asdict(service._cursor)
+        path = tmp_path / r.METADATA / ri.DATABASE
+        disk_before = path.read_bytes()
+        with monkeypatch.context() as patch:
+            patch.setattr(pi.Inventory, operation_name, failed)
+            with pytest.raises(OSError) as exc:
+                await service._work(service._inventory_window, exclusive=True)
+            assert exc.value.errno == error
+        assert calls == [method]
+        assert service.status() == before and asdict(service._cursor) == cursor
+        assert path.read_bytes() == disk_before
+        await complete(service)
+        assert service.status()["report"]["files"] == 3
+        assert service.status()["report"]["errors"] == 0
+    finally:
+        await service.close()
+
+
+@pytest.mark.usefixtures("default_preview_protocol")
+async def test_default_scan_session_eagain_retries_after_rollback(
+    tmp_path, monkeypatch, ordered_entries
+):
+    tree(tmp_path, files=3)
+    await seed(tmp_path)
+    service = await rs.RetentionService.open(tmp_path, resume=False)
+    blobs = r._identity((tmp_path / "s000" / "blobs").stat())
+    attempts = []
+
+    @contextmanager
+    def transient(fd, cookie):
+        if r._identity(os.fstat(fd)) == blobs:
+            attempts.append(cookie)
+
+            def entries():
+                yield "f000.json", 1
+                if len(attempts) < pi.ATTEMPTS:
+                    raise BlockingIOError(errno.EAGAIN, "private enumeration failure")
+                yield "f001.json", 2
+                yield "f002.json", 3
+
+            yield entries()
+        else:
+            with ordered_entries(fd, cookie) as entries:
+                yield entries
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(r, "_directory_entries", transient)
+            await service._work(service._inventory_window, exclusive=True)
+        assert attempts == [0] * pi.ATTEMPTS
+        assert service.status()["windows"] == 1
+        await complete(service)
+        assert service.status()["report"]["files"] == 3
+        assert service.status()["report"]["errors"] == 0
+    finally:
+        await service.close()
+
+
+@pytest.mark.usefixtures("default_preview_protocol")
+@pytest.mark.parametrize("error", [errno.EACCES, None])
+async def test_default_scan_root_guard_failure_is_not_session_error(
+    tmp_path, monkeypatch, ordered_entries, error
+):
+    tree(tmp_path, files=3)
+    await seed(tmp_path)
+    service = await rs.RetentionService.open(tmp_path, resume=False)
+    check = r.Root.check
+    failures = []
+
+    def unsafe(root):
+        # Fail only at the root guard inside the scan's Root.blobs(), not at
+        # inventory open/load, proving the session catch cannot hide it.
+        if sys._getframe(1).f_code.co_name == "blobs":
+            failures.append(True)
+            if error is not None:
+                raise OSError(error, "private root validation failure")
+            raise r.RetentionError("Blob root changed during operation")
+        return check(root)
+
+    try:
+        before = service.status()
+        with monkeypatch.context() as patch:
+            patch.setattr(r.Root, "check", unsafe)
+            with pytest.raises(OSError if error is not None else r.RetentionError):
+                await service._work(service._inventory_window, exclusive=True)
+        assert failures == [True]
+        assert service.status() == before
+    finally:
+        await service.close()
+
+
+@pytest.mark.usefixtures("default_preview_protocol")
+async def test_default_preview_never_follows_session_blobs_or_file_symlinks(
+    tmp_path, ordered_entries
+):
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    original = tree(root, sessions=2, files=3)
+    target = tree(outside, files=1)
+    (root / "session-link").symlink_to(outside / "s000", target_is_directory=True)
+    (root / "blobs-link").mkdir()
+    (root / "blobs-link" / "blobs").symlink_to(
+        outside / "s000" / "blobs", target_is_directory=True,
+    )
+    (root / "s000" / "blobs" / "linked.json").symlink_to(next(iter(target)))
+    service = await rs.RetentionService.open(root)
+    try:
+        await service.preview("30d")
+        await asyncio.wait_for(service.task, 10)
+        assert service.status()["state"] == "ready", service.status()
+        assert service.status()["report"]["files"] == 6
+        assert service.status()["report"]["skipped"] >= 3
+        assert service.status()["report"]["errors"] == 0
+        assert all(path.read_bytes() == body for path, body in {**original, **target}.items())
+    finally:
+        await service.close()
 
 
 @pytest.mark.parametrize("sessions,files", [(1, 83), (17, 5)])

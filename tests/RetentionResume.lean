@@ -1,5 +1,6 @@
 -- Inner protocol only: assumes the recovery gate below admits the claim.
-/- Proposed protocol only, not current RET-1. Run: lean tests/RetentionResume.lean
+/- RET-2 abstract protocol, not runtime authorization or a Python refinement.
+Run: lean tests/RetentionResume.lean (Lean 4.8.0, no extra packages).
 One serialized writer; committed records survive replacement, without rollback.
 A crash before a commit observes its predecessor. No ambiguous record is usable.
 Job includes canonical volume identity, not just its path. Validation and claim
@@ -255,7 +256,7 @@ example : replay 30 [12, 0, 12, 6] = false ∧ remaining 30 [12, 0, 12, 6] = 0 :
 #print axioms can_finish
 #print axioms enough_commits
 
-/- Combined RET-2 DESIGN model; not a change to RET-1 runtime authorization.
+/- Combined RET-2 abstract protocol model; not runtime authorization.
 
 Unlike the inner debt calculation, this model includes discovery. `names` is a
 durable inventory of logical session names; `cursor` is ONLY a volatile root
@@ -508,7 +509,7 @@ theorem gated_recovery {e s} (h : gate e s) :
   ⟨h.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.1⟩
 
 -- Apply eligibility is independent of READY expiry after the initial approval.
--- This is RET-2 design only. A successful recovery refresh is a new rolling
+-- In this RET-2 model, a successful recovery refresh is a new rolling
 -- anchor; a wait/read/failure/crash is not. No original deadline is modified.
 theorem approved_recovery_rolls_anchor {e s later} (first : gate e s)
     (approved : s.disk.phase = .approved) (approval : approvalValid s.disk)
@@ -752,7 +753,7 @@ example : eligible ⟨3, 100⟩ [3] (100 + week) ∧
 #print axioms fair_settlement
 end Combined
 
-/- Sealed RET-2 destructive-path DESIGN model (no runtime authorization).
+/- Sealed RET-2 destructive-path abstract model (no runtime authorization).
 
 This strengthens, rather than silently reuses, Combined's coarse settlement.
 Combined.Transition.settle records disposition, not proof that this job deleted bytes.
@@ -801,19 +802,26 @@ structure Manifest where
   members : List Candidate
   deriving DecidableEq
 
+-- The usual no-duplicates predicate, also available without List.Nodup in 4.8.0.
+def noDuplicates : List α → Prop
+  | [] => True
+  | x :: xs => x ∉ xs ∧ noDuplicates xs
+
 def wellFormed (m : Manifest) : Prop :=
-  (m.members.map Candidate.key).Nodup ∧
+  noDuplicates (m.members.map Candidate.key) ∧
     ∀ c ∈ m.members, c.key.mtime < m.scope.cutoff
 
-theorem sealed_rows_unique {m : Manifest} (valid : wellFormed m) : m.members.Nodup := by
-  have strip : ∀ xs : List Candidate, (xs.map Candidate.key).Nodup → xs.Nodup := by
+theorem sealed_rows_unique {m : Manifest} (valid : wellFormed m) :
+    noDuplicates m.members := by
+  have strip : ∀ xs : List Candidate, noDuplicates (xs.map Candidate.key) →
+      noDuplicates xs := by
     intro xs
     induction xs with
-    | nil => simp
+    | nil => exact fun _ => True.intro
     | cons x xs ih =>
       intro unique
-      simp only [List.map_cons, List.nodup_cons] at unique ⊢
-      exact ⟨fun member => unique.1 (List.mem_map_of_mem member), ih unique.2⟩
+      exact ⟨fun member => unique.1 (List.mem_map_of_mem (f := Candidate.key) member),
+        ih unique.2⟩
   exact strip m.members valid.1
 
 -- Exact membership, not just a subset of a live rescan, is the seal boundary.
@@ -1277,7 +1285,7 @@ theorem sealed_approval_implies_prior_control {d} (valid : approved d) :
     Combined.approvalValid (priorControl d) := by
   obtain ⟨m, a, _, ha, hm, scope, _, _, window, begun, inTime⟩ := valid
   exact ⟨⟨a.manifest.scope, d.readyAt, d.expires, a.approvedAt⟩,
-    by simp [priorControl, ha], by simpa [hm] using scope,
+    by simp [priorControl, ha], (congrArg Manifest.scope hm).trans scope,
     rfl, rfl, window, begun, inTime⟩
 
 #print axioms sealed_membership_never_expands

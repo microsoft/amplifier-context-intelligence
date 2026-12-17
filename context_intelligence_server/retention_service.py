@@ -579,9 +579,9 @@ class RetentionService:
                     raise r.RetentionError("Invalid RET-2 admission handoff") from None
             if (
                 foreign or anchor.get("confirmed_base_sha256") != fingerprint
-                or anchor.get("storage_identity") != self._root_generation
             ):
                 raise r.RetentionError("RET-2 checkpoint superseded or volume changed")
+            inventory.load(anchor)
         # No discovery, approval or deletion is admitted until JSON publication
         # and directory fsync settle. A second crash simply replays this handoff.
         if not same:
@@ -591,10 +591,15 @@ class RetentionService:
 
     def _load_ret2(self, anchor: dict) -> None:
         with self._ret2_inventory() as inventory:
-            ri.validate_volume(inventory.root, anchor.get("storage_identity"))
             state = inventory.load(anchor)
             state.pop("admission", None)
             job = state["job"]
+            # Historical decisions do not authorize more I/O and must not pin a
+            # successor to an old root generation. Unfinished work still binds
+            # inode + birth time; only mount-local st_dev may change on restart.
+            ri.volume_generation(anchor.get("storage_identity"))
+            if job["state"] not in TERMINAL:
+                ri.validate_volume(inventory.root, anchor["storage_identity"], recovery=True)
             now = time.time_ns()
             if job["state"] not in TERMINAL:
                 if not pi.eligible(state["last_active_at"], state["last_started_at"], now):
@@ -1292,11 +1297,28 @@ class RetentionService:
                         progress=progress,
                     )
                     if isinstance(inventory, ri.Inventory):
+                        captured = []
+                        assert self._root_generation is not None
                         for item in items:
-                            inventory.add(item)
+                            outcome = inventory.add(
+                                item, root_device=self._root_generation["root_device"],
+                            )
+                            if outcome is not None:
+                                # scan_window already counted this provisional
+                                # candidate. Commit only successfully captured
+                                # membership, counters and diagnostic samples.
+                                report.files -= 1
+                                report.logical_bytes -= item.fp[2]
+                                report.allocated_bytes -= item.allocated
+                                setattr(report, outcome, getattr(report, outcome) + 1)
+                                if item.uri in report.samples:
+                                    report.samples.remove(item.uri)
+                                continue
+                            captured.append(item)
                             state["candidate_count"] += 1
                             state["candidate_bytes"] += item.fp[2]
                             state["candidate_allocated"] += item.allocated
+                        items = captured
             finally:
                 progress.inventory = None
             now = time.time_ns()
@@ -1346,6 +1368,10 @@ class RetentionService:
         else:
             outcome = {}
         async with self.guard:
+            if self.job is not None and self.job["state"] in TERMINAL:
+                # Protocol-4 cancellation may already have committed while this
+                # worker was draining its admitted scan window.
+                return
             if self.cancel_requested.is_set():
                 outcome = {"state": "cancelled", "phase": "finished", "error": None}
             elif not self.accepting:
@@ -1527,15 +1553,18 @@ class RetentionService:
         await self._work(self._save, exclusive=True)
         await asyncio.sleep(0.05)
 
-    @staticmethod
-    def _ret2_matches(root: r.Root, row: tuple) -> bool | None:
+    def _ret2_matches(self, root: r.Root, row: tuple) -> bool | None:
         """None is absence, False is a changed physical generation."""
         address = r.exact_address(os.fsdecode(row[0]))
         try:
             with root.blobs(address.session) as fd:
                 st = os.stat(address.filename, dir_fd=fd, follow_symlinks=False)
+                assert self.job is not None and self._root_generation is not None
+                expected = ri.Inventory.fingerprint(
+                    row, self.job, self._root_generation["root_device"],
+                )
                 return (
-                    r._regular(st) and r.fingerprint(st) == tuple(json.loads(row[1]))
+                    r._regular(st) and r.fingerprint(st) == expected
                     and ri.birth_ns(fd, address.filename) == row[2]
                 )
         except FileNotFoundError:
@@ -1593,7 +1622,18 @@ class RetentionService:
                     )
                 elif row[4] == "pending":
                     with r.Ledger(inventory.root, writable=True) as ledger:
-                        if ledger.contains(os.fsdecode(row[0])):
+                        record = ledger.db.execute(
+                            "SELECT dev,ino,size,mtime_ns,ctime_ns,pending FROM expiry WHERE uri=?",
+                            (os.fsdecode(row[0]),),
+                        ).fetchone()
+                        # A fresh sealed preview and approval may reclaim an
+                        # original file left by a cancelled tombstone/unlink gap.
+                        # The tombstone is not authority; mismatched replacements
+                        # and settled records remain untouched.
+                        if record is not None and (
+                            tuple(record[1:5]) != tuple(json.loads(row[1]))[1:5]
+                            or record[5] != 1
+                        ):
                             inventory.settle(state, row, "skipped")
                         else:
                             inventory.db.execute(
@@ -1610,7 +1650,12 @@ class RetentionService:
                     state = inventory.load(job)
                     root = inventory.root
                     with root.checked_batch(), r.Ledger(root, writable=True) as ledger:
-                        item = r.Candidate(os.fsdecode(row[0]), tuple(json.loads(row[1])), row[3])
+                        assert self._root_generation is not None
+                        item = r.Candidate(
+                            os.fsdecode(row[0]),
+                            ri.Inventory.fingerprint(row, job, self._root_generation["root_device"]),
+                            row[3],
+                        )
                         record = ledger.db.execute(
                             "SELECT dev,ino,size,mtime_ns,ctime_ns,pending FROM expiry WHERE uri=?",
                             (item.uri,),
@@ -1619,7 +1664,7 @@ class RetentionService:
                         if match is not True:
                             inventory.settle(state, row, "changed" if match is False else "unresolved")
                         elif record is not None and (
-                            tuple(record[:5]) != item.fp or record[5] != 1
+                            tuple(record[1:5]) != item.fp[1:] or record[5] != 1
                         ):
                             inventory.settle(state, row, "unresolved")
                         else:
@@ -1751,24 +1796,31 @@ class RetentionService:
             assert job is not None
             # The outcome is already decided while its final checkpoint is in flight.
             if job["state"] in TERMINAL or self._terminal is not None:
-                return self.status()
-            self.cancel_requested.set()
-            if self._preview_protocol == ri.PROTOCOL:
+                if self._preview_protocol != ri.PROTOCOL:
+                    return self.status()
+                result = self.status()
+            elif self._preview_protocol == ri.PROTOCOL:
+                self.cancel_requested.set()
                 cancellation = asyncio.create_task(self._cancel_ret2())
                 try:
-                    return await asyncio.shield(cancellation)
+                    result = await asyncio.shield(cancellation)
                 except asyncio.CancelledError:
                     await cancellation
                     raise
-            if job["confirmed"]:
-                job["state"] = "cancelling"
-                return self.status()
             task = self.task
-            if job["state"] == "ready" or task is None or task.done():
-                await self._finish_preview({"state": "cancelled", "phase": "finished", "error": None})
-                return self._preview_cancel_status(job_id)
+            if self._preview_protocol != ri.PROTOCOL:
+                self.cancel_requested.set()
+                if job["confirmed"]:
+                    job["state"] = "cancelling"
+                    return self.status()
+                if job["state"] == "ready" or task is None or task.done():
+                    await self._finish_preview({"state": "cancelled", "phase": "finished", "error": None})
+                    return self._preview_cancel_status(job_id)
         # Wait outside the guard for the admitted scan window and persistence.
-        await asyncio.shield(task)
+        if task is not None:
+            await asyncio.shield(task)
+        if self._preview_protocol == ri.PROTOCOL:
+            return result
         return self._preview_cancel_status(job_id)
 
     def _preview_cancel_status(self, job_id: str) -> dict:

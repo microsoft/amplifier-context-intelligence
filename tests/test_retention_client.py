@@ -349,9 +349,11 @@ def test_real_cli_preview_confirmation_and_decline(live_retention, answer):
     if answer == "prune\n":
         assert result.returncode == 0 and "Disconnecting does NOT cancel" in output
         deadline = time.monotonic() + 5
-        while old.exists():
+        # Unlink precedes the durable completion checkpoint.
+        while service.status()["state"] == "running":
             assert time.monotonic() < deadline
             time.sleep(0.005)
+        assert not old.exists()
         status = run_cli(url, "prune-status")
         assert status.returncode == 0 and "completed" in status.stdout
     elif answer is None:

@@ -243,12 +243,14 @@ authorized confirmation is still required once for each new job.
 root's device and inode with `fstat` and positive birth time with Linux
 `STATX_BTIME`. It persists these three integers as `storage_identity`
 (`root_device`, `root_inode`, `root_birth_ns`), not as operator-entered settings.
-Recovery compares the saved identity with the actual root. Each inventory
+The OS can renumber the device after a restart. A device-number change alone
+does not block recovery when the root inode, birth time and inventory match.
+Valid terminal history does not bind the next preview to the old mount. Each inventory
 mutation rechecks root identity and exclusive ownership; sealed payloads bind
 their full fingerprint and birth time through unlink. There is no ctime-only
 or inode-only fallback.
 
-Missing birth-time support, a changed root generation or an unavailable owner
+Missing birth-time support, a changed root generation for unfinished work or an unavailable owner
 lock refuses pruning; it does not add an HTTP startup requirement. Checkpoint
 reads, decoding, inventory recovery, generation checks and continuation run on
 the background maintenance path. `/health` and `/status` do not wait for them.
@@ -264,8 +266,8 @@ must own the root, with online writers using its in-process coordinator.
 The nonblocking exclusive `root/.ci-retention-owner.lock` excludes a second
 maintenance owner, not arbitrary external file edits or older writers.
 Never unlink it or `root/.ci-blob-retention.lock`, change saved identity, or
-remove private state to force continuation. A remount that changes the observed
-generation closes pruning rather than silently adopting the new identity.
+remove private state to force continuation. A remount that changes the root
+generation cannot silently inherit an unfinished deletion.
 
 **What changes for a v4 job:**
 
@@ -297,8 +299,9 @@ generation closes pruning rather than silently adopting the new identity.
   age limit. The original 96-hour deadline still bounds preview discovery;
   READY expiry gates initial approval, **not** confirmed continuation.
 - Apply uses only sealed generations, never a fresh tree scan or imported legacy
-  pending expiry rows. Changed/replaced files remain; missing pre-intent and
-  already-tombstoned pending candidates are skipped. Fingerprint plus birth-time
+  pending expiry rows. Changed/replaced files remain; missing pre-intent files
+  are skipped. A tombstone is not proof of physical removal: after cancellation,
+  a new preview and approval can reclaim an eligible remaining file. Fingerprint plus birth-time
   validation and unlink share the same exclusive coordinator lease.
 - Intent, expiry tombstone, unlink/directory fsync, and settlement are separate
   durable steps, **not an atomic filesystem/SQLite transaction**. A missing
@@ -325,7 +328,7 @@ generation closes pruning rather than silently adopting the new identity.
    cutoff/generation, approval/activity anchors, last report and sanitized diagnostics. `503` while
    restoring or after an uncertain commit is not a missing job or a new slot.
    Malformed/incompatible approval, unknown protocol/schema, unavailable birth-time
-   checks, changed root identity or a superseding legacy confirmed file
+   checks, changed root generation during unfinished work or a superseding legacy confirmed file
    blocks pruning without stopping HTTP startup or unrelated ingestion. An
    unavailable expiry ledger can still delay affected blob publication as described above.
 2. For a planned rollback, pause scheduling/new retention requests, explicitly

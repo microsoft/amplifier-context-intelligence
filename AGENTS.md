@@ -302,6 +302,10 @@ default for new online jobs. Do not add manual qualification, provider labels,
 identity pinning or an enablement setting. At maintenance admission the server
 observes the root's device, inode and real Linux `STATX_BTIME`, persists them as
 `storage_identity`, and revalidates that generation on recovery and mutation.
+Check device IDs on the live mount, not as stable IDs across process restarts.
+Require root inode and birth-time continuity for unfinished work. Valid terminal
+history must not pin the next job to the previous mount. Clean partial sessions
+in bounded batches. Count isolated session access failures, not inventory faults.
 Payload birth time plus the full fingerprint protects sealed candidates.
 There is no ctime-only fallback. Missing birth times, changed identity or
 unavailable maintenance ownership must fail pruning closed, not crash HTTP

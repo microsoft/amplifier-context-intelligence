@@ -227,10 +227,12 @@ unlink. A single configured replica is not proof of exclusive ownership.
 
 - **Runtime identity:** On new maintenance admission, observe the root's device,
   inode and positive Linux `STATX_BTIME` and persist them as `storage_identity`.
-  Recovery compares the saved identity with the actual root; mutations recheck
-  root identity and exclusive maintenance ownership. Each candidate also binds
+  Device numbers are local to a mount, not persistent volume IDs. Across a
+  restart, a device renumbering alone must not prevent continuation with
+  matching root inode, birth time and validated inventory. Within a process,
+  mutations still recheck the live mount and exclusive ownership. Each candidate binds
   its birth time and full fingerprint. No ctime-only fallback exists.
-  Unavailable birth times or mismatches block maintenance only. These are real
+  Unavailable generation evidence blocks continuation, not HTTP. These are real
   runtime checks, not a provider-volume identity or a probe of power-loss
   durability. SQLite/FULL, directory synchronization, persistent state, trusted
   UTC and cooperative in-process writers remain operational assumptions.
@@ -245,11 +247,19 @@ unlink. A single configured replica is not proof of exclusive ownership.
   Successor admission commits a handoff containing the new anchor and the prior
   terminal decision with the inventory before publishing JSON. Recovery finishes
   only that recorded handoff; a mismatched anchor without it blocks maintenance.
+  A validated terminal job grants no further deletion authority. Its historical
+  mount must not prevent a fresh preview. Reclaim partial discovery state in
+  bounded batches even when cancellation or failure occurred mid-session.
 - **Frozen work:** Discovery commits eligible candidates, full fingerprint,
   birth time and accounting together, retaining candidates when temporary names
   compact. READY seals membership and counters. Apply never scans for new members
   or imports legacy expiry intents. It preserves changed generations; missing
-  pre-intent candidates and already-tombstoned pending candidates are skipped.
+  pre-intent candidates are skipped. A tombstone alone neither proves removal
+  nor authorizes it. A remaining eligible payload can be reclaimed under a
+  fresh sealed preview and approval without reviving a cancelled job.
+  Count isolated session or file access errors and continue discovery. Do not
+  count transient retries twice or treat root, inventory or commit failures
+  as skippable entries.
   The public job stays `version: 1` and exposes `protocol_version: 4`,
   `inventory_generation`, `storage_identity`, approval/activity anchors, `resume_count`
   and `unresolved`; these are not server release versions.
@@ -264,7 +274,7 @@ unlink. A single configured replica is not proof of exclusive ownership.
   or attempts do not. READY/scan expiry still applies to unconfirmed work only.
   Missing/stale/future activity interrupts the job, an expired READY becomes `cancelled`,
   and an expired preview scan becomes `failed`. Malformed/incompatible state or
-  unavailable generation checks or changed identity leave maintenance unavailable,
+  unavailable generation checks or a changed root generation for unfinished work leave maintenance unavailable,
   not a free slot. Checkpoint/inventory I/O, identity revalidation and continuation
   run in the background, outside HTTP readiness, as required by RST-1.
 - **Settlement/cancellation:** Per candidate, persist intent, then the existing

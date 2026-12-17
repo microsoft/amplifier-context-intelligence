@@ -447,6 +447,45 @@ async def test_successor_reclaims_candidates_and_session_markers_in_bounded_unit
         await service.close()
 
 
+async def test_partial_session_cleanup_restarts_with_terminal_decision(tmp_path, monkeypatch):
+    for n in range(65):
+        payload(tmp_path, f"blob-{n}")
+    service = await rs.RetentionService.open(tmp_path)
+    original = r.scan_window
+
+    def limited(*args, **kwargs):
+        return original(*args, **kwargs, max_candidates=8)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(r, "scan_window", limited)
+            identity = (await service.preview("30d"))["id"]
+            await until(lambda: service.report.files > 0)
+            await service.cancel(identity)
+    finally:
+        await service.close()
+    # Reopen each retirement transaction, as a process replacement would. Stop
+    # with partially cleaned discovery names, not merely candidate retirement.
+    monkeypatch.setattr(pi, "CLEANUP_BATCH", 2)
+    before = durable(tmp_path)
+    while True:
+        with r.Root(tmp_path) as root, ri.Inventory.open(root) as inventory:
+            state = inventory.load(before["job"])
+            assert inventory.reclaim(state)
+        if durable(tmp_path)["cleaning"] is not None:
+            break
+    with sqlite3.connect(tmp_path / r.METADATA / ri.DATABASE) as db:
+        assert db.execute("SELECT count(*) FROM names WHERE session=x''").fetchone()[0] > 0
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        assert service.status()["id"] == identity and service.status()["state"] == "cancelled"
+        assert durable(tmp_path)["approval"] is None
+        assert await ready(service) != identity
+        assert service.status()["report"]["files"] == 65
+    finally:
+        await service.close()
+
+
 @pytest.mark.parametrize("cut", [
     "preview_window", "before_seal", "after_seal",
     "before_approval", "after_approval",
@@ -796,6 +835,446 @@ async def test_enospc_settlement_rolls_back_credit_and_preserves_intent(tmp_path
         await service.close()
 
 
+@pytest.mark.parametrize("decision", ["cancelled", "failed"])
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_mid_session_terminal_preview_allows_successor(tmp_path, monkeypatch, decision, reopen):
+    for n in range(65):
+        payload(tmp_path, f"blob-{n}")
+    service = await rs.RetentionService.open(tmp_path)
+    original = r.scan_window
+
+    def limited(*args, **kwargs):
+        return original(*args, **kwargs, max_candidates=8)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(r, "scan_window", limited)
+            identity = (await service.preview("30d"))["id"]
+            await until(lambda: service.report.files > 0)
+            assert service._cursor.session is not None and not service._cursor.done
+            if decision == "cancelled":
+                await service.cancel(identity)
+            else:
+                service._scan_deadline = 0
+            await finish(service)
+        assert service.status()["state"] == decision
+        with sqlite3.connect(tmp_path / r.METADATA / ri.DATABASE) as db:
+            assert db.execute("SELECT 1 FROM names WHERE name=x'' AND done=0").fetchone()
+        if reopen:
+            await service.close()
+            service = await rs.RetentionService.open(tmp_path)
+        successor = await ready(service)
+        assert successor != identity
+        assert service.status()["report"]["files"] == 65
+        assert durable(tmp_path)["approval"] is None
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("cut", [
+    "preview_window", "after_seal", "after_approval", "before_unlink", "completed", "cancelled",
+])
+async def test_remount_device_change_keeps_authority_and_candidate_generations(
+    tmp_path, monkeypatch, cut,
+):
+    if cut in {"completed", "cancelled"}:
+        await predecessor(tmp_path, cut, monkeypatch)
+    else:
+        blob = payload(tmp_path)
+        replacement = payload(tmp_path, "replacement")
+        crash(tmp_path, cut)
+    before = durable(tmp_path)
+    # A real restart has discarded descriptors/cookies. Simulate only the
+    # mount-local device renumbering in root observations and payload stats.
+    volume, fingerprint = ri.volume_identity, r.fingerprint
+
+    def remounted(root):
+        return {**volume(root), "root_device": volume(root)["root_device"] + 1}
+
+    def remounted_file(st):
+        fp = fingerprint(st)
+        return (fp[0] + 1, *fp[1:])
+
+    monkeypatch.setattr(ri, "volume_identity", remounted)
+    monkeypatch.setattr(r, "fingerprint", remounted_file)
+    if cut not in {"completed", "cancelled", "preview_window"}:
+        replacement.unlink()
+        replacement = payload(tmp_path, "replacement")
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        if service.task is not None:
+            await finish(service)
+        result = service.status()
+        assert result["id"] == before["job"]["id"]
+        assert durable(tmp_path)["approval"] == before["approval"]
+        if cut in {"completed", "cancelled"}:
+            assert result["state"] == cut and service.task is None
+            assert await ready(service) != result["id"]
+        elif not before["job"]["confirmed"]:
+            assert result["state"] == "ready" and blob.exists()
+            await service.start(result["id"], "prune")
+            await finish(service)
+            assert service.status()["report"]["deleted"] == (2 if cut == "preview_window" else 1)
+            assert service.status()["report"]["changed"] == int(cut == "after_seal")
+        else:
+            assert result["state"] == "completed", result
+            assert result["report"]["deleted"] == 1 and result["report"]["changed"] == 1
+            assert not blob.exists() and replacement.exists()
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("independent_moves", [False, True])
+async def test_repeated_remount_capture_preserves_device_provenance(
+    tmp_path, monkeypatch, independent_moves,
+):
+    blobs = [payload(tmp_path, str(n)) for n in range(3)]
+    volume, fingerprint, scan = ri.volume_identity, r.fingerprint, r.scan_window
+    mount = 0
+    independent_inode = None
+
+    def remounted(root):
+        observed = volume(root)
+        return {**observed, "root_device": observed["root_device"] + mount}
+
+    def observed_file(st):
+        fp = fingerprint(st)
+        # On B the independent device has A's former device number. On C it
+        # either stays independent or collides with the current root number.
+        offset = mount
+        if st.st_ino == independent_inode:
+            offset = mount if independent_moves and mount == 2 else 0
+        return (fp[0] + offset, *fp[1:])
+
+    async def paused():
+        pass
+
+    monkeypatch.setattr(ri, "volume_identity", remounted)
+    monkeypatch.setattr(r, "fingerprint", observed_file)
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_preview", paused)
+            identity = (await service.preview("30d"))["id"]
+            await finish(service)
+            patch.setattr(r, "scan_window", lambda *a, **k: scan(*a, **k, max_candidates=1))
+            await service._work(service._inventory_window, exclusive=True)
+        assert durable(tmp_path)["candidate_count"] == 1
+        with sqlite3.connect(tmp_path / r.METADATA / ri.DATABASE) as db:
+            captured = os.fsdecode(db.execute("SELECT uri FROM candidates").fetchone()[0])
+        independent = next(blob for blob in blobs if r.exact_address(captured).filename != blob.name)
+        independent_inode = independent.stat().st_ino
+    finally:
+        await service.close()
+    mount = 1
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        await finish(service)
+        assert service.status()["state"] == "ready"
+        assert durable(tmp_path)["candidate_count"] == 3
+        assert durable(tmp_path)["approval"] is None
+        with sqlite3.connect(tmp_path / r.METADATA / ri.DATABASE) as db:
+            for uri, raw in db.execute("SELECT uri,fp FROM candidates"):
+                saved = json.loads(raw)
+                if r.exact_address(os.fsdecode(uri)).filename == independent.name:
+                    assert saved[0] == independent.stat().st_dev and saved[5] == "device"
+                else:
+                    assert saved[0] == 0 and saved[5] == "root"
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_apply_ret2", paused)
+            await service.start(identity, "prune")
+            await finish(service)
+        approval = durable(tmp_path)["approval"]
+        assert all(blob.exists() for blob in blobs)
+    finally:
+        await service.close()
+    mount = 2
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        assert service.status()["id"] == identity
+        await finish(service)
+        result = service.status()
+        assert result["state"] == "completed", result
+        assert result["report"]["deleted"] == 3 - int(independent_moves)
+        assert result["report"]["changed"] == int(independent_moves)
+        assert [blob.exists() for blob in blobs] == [
+            bool(independent_moves and blob == independent) for blob in blobs
+        ]
+        assert durable(tmp_path)["approval"] == approval
+    finally:
+        await service.close()
+
+
+async def test_legacy_candidate_fingerprint_survives_remount(tmp_path, monkeypatch):
+    blob = payload(tmp_path)
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        identity = await ready(service)
+    finally:
+        await service.close()
+    # Model persisted five-number rows from before provenance tagging.
+    with sqlite3.connect(tmp_path / r.METADATA / ri.DATABASE) as db:
+        uri, raw = db.execute("SELECT uri,fp FROM candidates").fetchone()
+        fp = json.loads(raw)[:5]
+        fp[0] = durable(tmp_path)["storage_identity"]["root_device"]
+        db.execute("DROP TRIGGER immutable_candidate")
+        db.execute("UPDATE candidates SET fp=? WHERE uri=?", (json.dumps(fp), uri))
+    volume, fingerprint = ri.volume_identity, r.fingerprint
+
+    def remounted(root):
+        observed = volume(root)
+        return {**observed, "root_device": observed["root_device"] + 1}
+
+    def remounted_file(st):
+        fp = fingerprint(st)
+        return (fp[0] + 1, *fp[1:])
+
+    monkeypatch.setattr(ri, "volume_identity", remounted)
+    monkeypatch.setattr(r, "fingerprint", remounted_file)
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        await service.start(identity, "prune")
+        await finish(service)
+        assert service.status()["state"] == "completed"
+        assert service.status()["report"]["deleted"] == 1 and not blob.exists()
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("stage", ["reopen", "stat", "birth"])
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ENOENT, errno.EAGAIN])
+async def test_candidate_capture_access_failure_has_exact_durable_counters(
+    tmp_path, monkeypatch, stage, error,
+):
+    bad = payload(tmp_path, "bad", session="bad")
+    healthy = [payload(tmp_path, str(n), session="healthy") for n in range(2)]
+    add, opening, stating, birth = ri.Inventory.add, os.open, os.stat, ri.birth_ns
+    capturing = False
+    injected = 0
+
+    def fail():
+        nonlocal injected
+        if not injected:
+            injected += 1
+            if error == errno.ENOENT:
+                bad.unlink()
+            raise OSError(error, "fixture candidate access")
+
+    def adding(self, item, *args, **kwargs):
+        nonlocal capturing
+        capturing = item.uri == r.address_from_filename("bad", bad.name).uri
+        try:
+            return add(self, item, *args, **kwargs)
+        finally:
+            capturing = False
+
+    def opened(name, *args, **kwargs):
+        if capturing and stage == "reopen" and name == "bad":
+            fail()
+        return opening(name, *args, **kwargs)
+
+    def stated(name, *args, **kwargs):
+        if capturing and stage == "stat" and name == bad.name:
+            fail()
+        return stating(name, *args, **kwargs)
+
+    def born(fd, name=""):
+        if capturing and stage == "birth" and name == bad.name:
+            fail()
+        return birth(fd, name)
+
+    monkeypatch.setattr(ri.Inventory, "add", adding)
+    monkeypatch.setattr(os, "open", opened)
+    monkeypatch.setattr(os, "stat", stated)
+    monkeypatch.setattr(ri, "birth_ns", born)
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        identity = await ready(service)
+        state = durable(tmp_path)
+        report = service.status()["report"]
+        count = 3 if error == errno.EAGAIN else 2
+        assert injected == 1
+        assert state["candidate_count"] == report["files"] == count
+        assert state["candidate_bytes"] == report["logical_bytes"] == sum(
+            blob.stat().st_size for blob in healthy + ([bad] if count == 3 else [])
+        )
+        assert state["candidate_allocated"] == report["allocated_bytes"]
+        assert report["errors"] == int(error == errno.EACCES)
+        # Discovery also counts the RET-2 owner lock as a non-session entry.
+        assert report["skipped"] == 1 + int(error == errno.ENOENT)
+        assert count == 3 or r.address_from_filename("bad", bad.name).uri not in report["samples"]
+        assert state["report"] == report and state["approval"] is None
+    finally:
+        await service.close()
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        assert service.status()["id"] == identity and service.status()["report"] == report
+        await service.start(identity, "prune")
+        await finish(service)
+        assert service.status()["report"]["deleted"] == count
+        assert bad.exists() is (error == errno.EACCES)
+        assert all(not blob.exists() for blob in healthy)
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("failure", ["unsupported_birth", "root_guard", "inventory"])
+async def test_candidate_capture_does_not_count_guard_failures(tmp_path, monkeypatch, failure):
+    blob = payload(tmp_path)
+    add, birth, check = ri.Inventory.add, ri.birth_ns, r.Root.check
+    capturing = False
+
+    def adding(self, item, *args, **kwargs):
+        nonlocal capturing
+        capturing = True
+        try:
+            if failure == "inventory":
+                raise sqlite3.OperationalError("fixture inventory write failure")
+            return add(self, item, *args, **kwargs)
+        finally:
+            capturing = False
+
+    def born(fd, name=""):
+        if capturing and name and failure == "unsupported_birth":
+            raise r.RetentionError("Storage does not supply a birth-time generation")
+        return birth(fd, name)
+
+    def checked(self):
+        if capturing and failure == "root_guard":
+            raise PermissionError(errno.EACCES, "fixture root guard")
+        return check(self)
+
+    monkeypatch.setattr(ri.Inventory, "add", adding)
+    monkeypatch.setattr(ri, "birth_ns", born)
+    monkeypatch.setattr(r.Root, "check", checked)
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        await service.preview("30d")
+        await finish(service)
+        assert service.status()["state"] == "failed"
+        assert durable(tmp_path)["candidate_count"] == 0
+        assert durable(tmp_path)["approval"] is None and blob.exists()
+    finally:
+        await service.close()
+
+
+async def test_live_device_change_still_fences_mutation(tmp_path, monkeypatch):
+    blob = payload(tmp_path)
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        identity = await ready(service)
+        before = durable(tmp_path)
+        original = ri.volume_identity
+
+        def changed(root):
+            observed = original(root)
+            return {**observed, "root_device": observed["root_device"] + 1}
+
+        monkeypatch.setattr(ri, "volume_identity", changed)
+        with pytest.raises(rs.JobUnavailable):
+            await service.start(identity, "prune")
+        assert durable(tmp_path) == before and blob.exists()
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("decision", ["completed", "cancelled"])
+async def test_terminal_history_does_not_pin_root_generation(tmp_path, monkeypatch, decision):
+    await predecessor(tmp_path, decision, monkeypatch)
+    previous = durable(tmp_path)
+    original = ri.volume_identity
+
+    def changed(root):
+        observed = original(root)
+        return {**observed, "root_inode": observed["root_inode"] + 1,
+                "root_birth_ns": observed["root_birth_ns"] + 1}
+
+    monkeypatch.setattr(ri, "volume_identity", changed)
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        assert service.status()["state"] == decision and service.task is None
+        assert durable(tmp_path) == previous
+        assert await ready(service) != previous["job"]["id"]
+        assert durable(tmp_path)["approval"] is None
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_cancel_ack_waits_for_worker_and_allows_immediate_successor(
+    tmp_path, monkeypatch, confirmed,
+):
+    payload(tmp_path)
+    service = await rs.RetentionService.open(tmp_path)
+    unwinding, release = asyncio.Event(), asyncio.Event()
+    original = service._apply_ret2 if confirmed else service._preview
+
+    async def worker():
+        if confirmed:
+            await until(service.cancel_requested.is_set)
+        await original()
+        unwinding.set()
+        await release.wait()
+
+    try:
+        if confirmed:
+            identity = await ready(service)
+            with monkeypatch.context() as patch:
+                patch.setattr(service, "_apply_ret2", worker)
+                await service.start(identity, "prune")
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(service, "_preview", worker)
+                identity = (await service.preview("30d"))["id"]
+        cancellation = asyncio.create_task(service.cancel(identity))
+        try:
+            await until(unwinding.is_set)
+            await until(lambda: service.job["state"] == "cancelled")
+            assert durable(tmp_path)["job"]["state"] == "cancelled"
+            assert not cancellation.done(), "cancel acknowledged a still-owned worker"
+        finally:
+            release.set()
+            await cancellation
+        assert service.task.done()
+        assert await ready(service) != identity
+    finally:
+        release.set()
+        await service.close()
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+async def test_tombstone_orphan_requires_fresh_approval_and_preserves_replacement(
+    tmp_path, replacement,
+):
+    blob = payload(tmp_path)
+    crash(tmp_path, "before_unlink")  # Real durable tombstone, original file still present.
+    original = durable(tmp_path)
+    service = await rs.RetentionService.open(tmp_path, resume=False)
+    try:
+        await service.cancel(original["job"]["id"])
+    finally:
+        await service.close()
+    if replacement:
+        blob.unlink()
+        blob = payload(tmp_path)
+    service = await rs.RetentionService.open(tmp_path)
+    try:
+        assert service.status()["state"] == "cancelled" and blob.exists()
+        identity = await ready(service)
+        assert identity != original["job"]["id"] and blob.exists()
+        assert durable(tmp_path)["approval"] is None
+        assert service.status()["report"]["files"] == 1
+        await service.start(identity, "prune")
+        await finish(service)
+        result = service.status()
+        assert result["state"] == "completed", result
+        assert result["report"]["deleted"] == int(not replacement)
+        assert blob.exists() is replacement
+        assert durable(tmp_path)["approval"]["id"] == identity
+    finally:
+        await service.close()
+
+
 async def test_deletion_yields_to_real_foreground_io(tmp_path):
     for n in range(96):
         payload(tmp_path, f"blob-{n}")
@@ -803,14 +1282,19 @@ async def test_deletion_yields_to_real_foreground_io(tmp_path):
     try:
         identity = await ready(service)
         await service.start(identity, "prune")
+        await until(lambda: service.report.deleted > 0)
         store = AsyncDiskBlobStore(tmp_path)
+        progress = []
         async def lane(n):
             for i in range(12):
                 uri = await asyncio.wait_for(store.write(f"live-{n}", str(i), {"i": i}), 3)
+                progress.append(service.report.deleted)
                 assert await asyncio.wait_for(store.read(uri), 3) == {"i": i}
-        async with asyncio.timeout(12):
-            await asyncio.gather(*(lane(n) for n in range(4)))
-            await finish(service)
+        # Per-operation bounds test foreground responsiveness. Total maintenance
+        # throughput depends on fsync latency and is not a foreground deadline.
+        await asyncio.gather(*(lane(n) for n in range(4)))
+        assert any(0 < deleted < 96 for deleted in progress)
+        await finish(service)
         assert service.status()["state"] == "completed"
         assert service.status()["report"]["deleted"] == 96
         assert len(list(tmp_path.glob("live-*/blobs/*.json"))) == 48
